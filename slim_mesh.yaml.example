@@ -1,0 +1,40 @@
+# Slim Mesh configuration (behavior only — never put API keys or secrets here).
+# Copy to slim_mesh.yaml to customize locally.
+
+db_path: ./slim_mesh.db
+
+server:
+  host: 127.0.0.1
+  port: 8765
+
+scheduler:
+  poll_seconds: 10
+  max_retries: 2
+  task_timeout_seconds: 600
+  test_timeout_seconds: 120
+  cooldown_base_seconds: 300     # 5m -> 15m -> 45m -> capped at 6h
+  cooldown_max_seconds: 21600
+
+opencode:
+  binary: opencode
+  # Ordered failover list (verified with `opencode models` on v2.6.6).
+  # Free models may retain/log prompts upstream — uncheck "Allow free models" for private tasks.
+  models:
+    - id: "opencode/deepseek-v4.1-flash-free"
+      free: true
+    - id: "opencode/big-pickle"
+      free: true
+    - id: "opencode/flint-v1.1-free"
+      free: true
+    - id: "opencode/mimo-v2.6-flash-free"
+      free: true
+    - id: "opencode/nemotron-3.5-lightning-free"
+      free: true
+    - id: "opencode/hy4-flash-free"
+      free: true
+    - id: "opencode/iceman-free"
+      free: true
+    - id: "opencode/muse-ember-1.1-free"
+      free: true
+    - id: "opencode/subq-savant-1.4-free"
+      free: true

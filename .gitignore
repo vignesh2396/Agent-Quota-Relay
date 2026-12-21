@@ -1,0 +1,31 @@
+# Secrets & local environment
+.env
+.env.*
+*.env
+
+# Local Slim Mesh config & SQLite state
+slim_mesh.yaml
+*.db
+*.db-wal
+*.db-shm
+
+# Isolated task worktrees (includes preserved legacy worktrees)
+.mesh_worktrees/
+
+# Python / build artifacts
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+
+# Logs, PID files & external hook leftovers
+*.log
+*.pid
+WORKSPACE_CACHE.md

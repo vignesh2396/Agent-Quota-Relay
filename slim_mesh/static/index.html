@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Quota Relay — Live Queue &amp; OpenCode Monitor</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --panel: #171b24;
+    --panel-2: #1f2532;
+    --border: #2a3142;
+    --text: #e6ebf5;
+    --muted: #93a0b8;
+    --accent: #5ea1ff;
+    --ok: #3ad29f;
+    --warn: #f5b951;
+    --bad: #ff6b72;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.45;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 14px 20px; background: var(--panel);
+    border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 0.78rem; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(58,210,159,.4); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,185,81,.4); }
+  .pill.bad { color: var(--bad); border-color: rgba(255,107,114,.4); }
+  .pill.info { color: var(--accent); border-color: rgba(94,161,255,.4); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  main { padding: 18px 20px; max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
+  .pipeline {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px;
+  }
+  .stage-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .stage-card .num { font-size: 1.5rem; font-weight: 700; }
+  .stage-card .lbl { font-size: 0.74rem; color: var(--muted); letter-spacing: .04em; }
+  .layout { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; }
+  @media (max-width: 980px) { .layout { grid-template-columns: 1fr; } }
+  section.card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  section.card h2 {
+    margin: 0 0 12px; font-size: 0.92rem; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .05em; display: flex;
+    justify-content: space-between; align-items: center;
+  }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel-2);
+    color: var(--text); border-radius: 7px; padding: 6px 12px; font-size: 0.82rem;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #0b1020; border-color: var(--accent); font-weight: 600; }
+  button.ok { background: var(--ok); color: #0b1020; border-color: var(--ok); font-weight: 600; }
+  button.bad { border-color: rgba(255,107,114,.55); color: var(--bad); }
+  input, textarea, select {
+    width: 100%; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px;
+    font-family: inherit; font-size: 0.85rem;
+  }
+  textarea { min-height: 70px; resize: vertical; }
+  label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 3px; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .form-grid .full { grid-column: 1 / -1; }
+  .task-item {
+    border: 1px solid var(--border); background: var(--panel-2); border-radius: 9px;
+    padding: 10px 12px; margin-bottom: 8px; cursor: pointer;
+  }
+  .task-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .task-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .task-title { font-weight: 600; font-size: 0.92rem; }
+  .meta { font-size: 0.76rem; color: var(--muted); margin-top: 4px; display: flex; flex-wrap: wrap; gap: 10px; }
+  .badge { font-size: 0.7rem; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .b-QUEUED { background: rgba(94,161,255,.15); color: var(--accent); }
+  .b-RUNNING { background: rgba(167,139,250,.2); color: var(--violet); }
+  .b-WAITING_QUOTA { background: rgba(245,185,81,.2); color: var(--warn); }
+  .b-REVIEW { background: rgba(58,210,159,.18); color: var(--ok); }
+  .b-MERGED { background: rgba(58,210,159,.32); color: #d8fff0; }
+  .b-FAILED { background: rgba(255,107,114,.2); color: var(--bad); }
+  .b-CANCELLED { background: rgba(147,160,184,.18); color: var(--muted); }
+  .events {
+    max-height: 280px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.76rem; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px;
+  }
+  .ev { padding: 3px 0; border-bottom: 1px dashed rgba(42,49,66,.6); word-break: break-word; }
+  .ev:last-child { border-bottom: none; }
+  .ev-warn { color: var(--warn); }
+  .ev-error { color: var(--bad); }
+  pre.diff {
+    max-height: 300px; overflow: auto; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    font-size: 0.76rem; margin: 8px 0 0; white-space: pre-wrap; word-break: break-word;
+  }
+  .d-add { color: #5ce6a0; }
+  .d-del { color: #ff8c92; }
+  .d-hunk { color: #79b8ff; }
+  .muted { color: var(--muted); font-size: 0.82rem; }
+  .check { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
+  .check input { width: auto; }
+  .toast {
+    position: fixed; bottom: 16px; right: 16px; background: var(--panel-2);
+    border: 1px solid var(--accent); padding: 9px 14px; border-radius: 8px;
+    font-size: 0.82rem; display: none;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>⚡ Agent Quota Relay</span>
+    <span id="stream-pill" class="pill">Connecting…</span>
+    <span id="opencode-pill" class="pill">OpenCode…</span>
+  </div>
+  <div class="row">
+    <div id="cooldown-pills" class="row"></div>
+    <button onclick="clearCooldowns()">Clear Cooldowns</button>
+    <button class="primary" onclick="triggerRunner()">Wake Scheduler</button>
+  </div>
+</header>
+
+<main>
+  <div class="pipeline" id="pipeline"></div>
+
+  <section class="card">
+    <h2>Add Task (Direct to QUEUED)</h2>
+    <form id="add-form" class="form-grid" onsubmit="submitTask(event)">
+      <div>
+        <label for="f-title">Title</label>
+        <input id="f-title" required placeholder="Fix retry logic in client.py" />
+      </div>
+      <div>
+        <label for="f-repo">Target Git Repo Path</label>
+        <input id="f-repo" required placeholder="C:\Dev\my-project" />
+      </div>
+      <div class="full">
+        <label for="f-prompt">Prompt for OpenCode</label>
+        <textarea id="f-prompt" required placeholder="Describe the exact change to implement…"></textarea>
+      </div>
+      <div>
+        <label for="f-test">Optional Test Command</label>
+        <input id="f-test" placeholder="pytest -q" />
+      </div>
+      <div class="form-grid">
+        <div>
+          <label for="f-prio">Priority</label>
+          <select id="f-prio">
+            <option value="high">high</option>
+            <option value="normal" selected>normal</option>
+            <option value="low">low</option>
+          </select>
+        </div>
+        <div>
+          <label for="f-after">Run After (ISO UTC, optional)</label>
+          <input id="f-after" placeholder="2026-12-22T08:00:00Z" />
+        </div>
+      </div>
+      <div class="full row" style="justify-content: space-between;">
+        <div class="row">
+          <label class="check"><input id="f-free" type="checkbox" checked /> Allow free models</label>
+          <label class="check"><input id="f-auto" type="checkbox" /> Auto-merge if tests pass</label>
+        </div>
+        <button type="submit" class="primary">Queue Task</button>
+      </div>
+    </form>
+  </section>
+
+  <div class="layout">
+    <section class="card">
+      <h2>Task Queue <span id="task-total" class="muted">0 tasks</span></h2>
+      <div id="task-list"><p class="muted">No tasks queued yet.</p></div>
+    </section>
+
+    <section class="card">
+      <h2>Execution Inspector <span id="sel-id" class="muted">Select a task</span></h2>
+      <div id="detail-body"><p class="muted">Click any task on the left to watch its live stage log, inspect the git diff, and merge/retry/discard.</p></div>
+    </section>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let snapshot = { counts: {}, tasks: [], cooldowns: [], models: [] };
+let selectedId = null;
+let lastRenderedDiff = "";
+
+const STAGES = ["QUEUED", "RUNNING", "WAITING_QUOTA", "REVIEW", "MERGED", "FAILED"];
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._t);
+  window._t = setTimeout(() => { el.style.display = "none"; }, 3500);
+}
+
+function fmtRemaining(untilSec) {
+  const diff = Math.max(0, Math.round(untilSec - Date.now() / 1000));
+  if (diff <= 0) return "ready";
+  const m = Math.floor(diff / 60), s = diff % 60;
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m ${String(s).padStart(2, "0")}s`;
+}
+
+function renderPipeline() {
+  const el = document.getElementById("pipeline");
+  el.innerHTML = STAGES.map(s => `
+    <div class="stage-card">
+      <div class="num">${snapshot.counts?.[s] ?? 0}</div>
+      <div class="lbl">${s.replace("_", " ")}</div>
+    </div>
+  `).join("");
+}
+
+function renderCooldowns() {
+  const el = document.getElementById("cooldown-pills");
+  const active = (snapshot.cooldowns || []).filter(c => c.cooldown_until > Date.now() / 1000);
+  if (!active.length) {
+    el.innerHTML = `<span class="pill ok">All models ready</span>`;
+    return;
+  }
+  el.innerHTML = active.map(c =>
+    `<span class="pill warn" title="${esc(c.last_error)}">${esc(c.model)} · ${fmtRemaining(c.cooldown_until)}</span>`
+  ).join("");
+}
+
+function renderTasks() {
+  const list = document.getElementById("task-list");
+  const tasks = snapshot.tasks || [];
+  document.getElementById("task-total").textContent = `${tasks.length} task${tasks.length === 1 ? "" : "s"}`;
+  if (!tasks.length) {
+    list.innerHTML = `<p class="muted">No tasks queued yet.</p>`;
+    return;
+  }
+  list.innerHTML = tasks.map(t => {
+    const activeCls = t.task_id === selectedId ? "active" : "";
+    const modelTxt = t.assigned_model
+      ? (t.assigned_model.startsWith(`${t.assigned_worker}/`)
+          ? esc(t.assigned_model)
+          : `${esc(t.assigned_worker)}/${esc(t.assigned_model)}`)
+      : "unassigned";
+    const retryTxt = t.status === "WAITING_QUOTA" && t.next_retry_at
+      ? ` · resume in ${fmtRemaining(t.next_retry_at)}` : "";
+    return `
+      <div class="task-item ${activeCls}" onclick="selectTask('${esc(t.task_id)}')">
+        <div class="task-top">
+          <div class="task-title">${esc(t.title)}</div>
+          <span class="badge b-${esc(t.status)}">${esc(t.status)}${esc(retryTxt)}</span>
+        </div>
+        <div class="meta">
+          <span>${esc(t.task_id)}</span>
+          <span>prio: ${esc(t.priority)}</span>
+          <span>${modelTxt}</span>
+          <span>${t.allow_free_models ? "free ok" : "paid only"}</span>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function colorDiff(raw) {
+  if (!raw) return `<span class="muted">No diff available yet.</span>`;
+  return raw.split("\n").map(line => {
+    if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="d-add">${esc(line)}</span>`;
+    if (line.startsWith("-") && !line.startsWith("---")) return `<span class="d-del">${esc(line)}</span>`;
+    if (line.startsWith("@@")) return `<span class="d-hunk">${esc(line)}</span>`;
+    return esc(line);
+  }).join("\n");
+}
+
+async function selectTask(taskId) {
+  selectedId = taskId;
+  renderTasks();
+  document.getElementById("sel-id").textContent = taskId;
+  const detailRes = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+  if (!detailRes.ok) return;
+  const { task, events } = await detailRes.json();
+
+  let diffText = "";
+  if (task.branch_name || task.worktree_path) {
+    const dRes = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/diff`);
+    if (dRes.ok) diffText = (await dRes.json()).diff || "";
+  }
+  lastRenderedDiff = diffText;
+
+  const actions = [];
+  if (task.status === "REVIEW") actions.push(`<button class="ok" onclick="taskAction('${esc(taskId)}','merge')">Merge Branch</button>`);
+  if (task.status !== "RUNNING" && task.status !== "MERGED") actions.push(`<button onclick="taskAction('${esc(taskId)}','retry')">Retry</button>`);
+  if (task.status === "QUEUED" || task.status === "WAITING_QUOTA") actions.push(`<button class="bad" onclick="taskAction('${esc(taskId)}','cancel')">Cancel</button>`);
+  if (task.status === "REVIEW" || task.status === "FAILED") actions.push(`<button class="bad" onclick="taskAction('${esc(taskId)}','discard')">Discard Worktree</button>`);
+
+  const evHtml = (events || []).map(ev => {
+    const ts = new Date(ev.created_at * 1000).toLocaleTimeString();
+    const cls = ev.level === "error" ? "ev-error" : ev.level === "warn" ? "ev-warn" : "";
+    return `<div class="ev ${cls}">[${esc(ts)}] <b>${esc(ev.stage)}</b> ${esc(ev.message)}</div>`;
+  }).join("") || `<div class="muted">No events recorded.</div>`;
+
+  document.getElementById("detail-body").innerHTML = `
+    <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+      <span class="badge b-${esc(task.status)}">${esc(task.status)}</span>
+      <div class="row">${actions.join("")}</div>
+    </div>
+    <div class="muted">Repo: <code>${esc(task.repo_path)}</code></div>
+    ${task.branch_name ? `<div class="muted">Branch: <code>${esc(task.branch_name)}</code></div>` : ""}
+    ${task.test_passed !== null ? `<div class="muted">Test Gate: <b>${task.test_passed ? "PASSED" : "FAILED"}</b></div>` : ""}
+    ${task.last_error ? `<div class="muted" style="color:var(--bad); margin-top:4px;">Error: ${esc(task.last_error)}</div>` : ""}
+    <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Timeline Log</div>
+    <div class="events">${evHtml}</div>
+    <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Git Diff ${task.diff_stat ? `(${esc(task.diff_stat)})` : ""}</div>
+    <pre class="diff">${colorDiff(diffText)}</pre>
+  `;
+}
+
+async function taskAction(taskId, action) {
+  const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/${action}`, { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    toast(`Error: ${data.detail || res.statusText}`);
+    return;
+  }
+  toast(`${action} succeeded for ${taskId}`);
+  await selectTask(taskId);
+}
+
+async function submitTask(ev) {
+  ev.preventDefault();
+  const body = {
+    title: document.getElementById("f-title").value.trim(),
+    repo_path: document.getElementById("f-repo").value.trim(),
+    prompt: document.getElementById("f-prompt").value.trim(),
+    test_cmd: document.getElementById("f-test").value.trim(),
+    priority: document.getElementById("f-prio").value,
+    run_after: document.getElementById("f-after").value.trim() || null,
+    allow_free_models: document.getElementById("f-free").checked,
+    auto_merge: document.getElementById("f-auto").checked,
+  };
+  const res = await fetch("/api/tasks", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { toast(`Error: ${data.detail || res.statusText}`); return; }
+  document.getElementById("f-title").value = "";
+  document.getElementById("f-prompt").value = "";
+  toast(`Queued ${data.task_id}`);
+  await selectTask(data.task_id);
+}
+
+async function triggerRunner() {
+  const res = await fetch("/api/runner/trigger", { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  toast(`Scheduler: ${data.status || res.status}`);
+}
+
+async function clearCooldowns() {
+  const res = await fetch("/api/cooldowns/clear", { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  toast(`Cleared ${data.cleared ?? 0} cooldown(s)`);
+}
+
+async function loadHealth() {
+  try {
+    const res = await fetch("/api/health");
+    const data = await res.json();
+    const oc = (data.adapters || []).find(a => a.name === "opencode");
+    const pill = document.getElementById("opencode-pill");
+    if (oc && oc.available) {
+      pill.className = "pill ok";
+      pill.textContent = "OpenCode ready";
+      pill.title = oc.detail;
+    } else {
+      pill.className = "pill warn";
+      pill.textContent = "OpenCode missing";
+      pill.title = oc ? oc.detail : "OpenCode not found";
+    }
+  } catch { /* ignore */ }
+}
+
+function connectSSE() {
+  const pill = document.getElementById("stream-pill");
+  const es = new EventSource("/api/stream");
+  es.onopen = () => { pill.className = "pill ok"; pill.textContent = "Live SSE"; };
+  es.onerror = () => { pill.className = "pill bad"; pill.textContent = "Reconnecting…"; };
+  es.addEventListener("snapshot", async (ev) => {
+    snapshot = JSON.parse(ev.data);
+    renderPipeline();
+    renderCooldowns();
+    renderTasks();
+    if (selectedId) await selectTask(selectedId);
+  });
+}
+
+setInterval(() => { renderCooldowns(); renderTasks(); }, 1000);
+loadHealth();
+connectSSE();
+</script>
+</body>
+</html>

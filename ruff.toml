@@ -1,0 +1,15 @@
+# Project lint policy.
+# Formatting is enforced separately by `ruff format`.
+target-version = "py312"
+line-length = 88
+
+[lint]
+ignore = [
+    # Runtime cleanup/probe paths deliberately guard unexpected failures so the
+    # scheduler loop never dies on a single task or subprocess error.
+    "BLE001",
+    "S110",
+    "S112",
+    # subprocess.run call sites inspect returncode explicitly.
+    "PLW1510",
+]

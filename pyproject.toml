@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slim-mesh"
+version = "1.0.0"
+description = "Agent Quota Relay (slim-mesh): quota-aware coding task queue & OpenCode auto-resume orchestrator with live SSE dashboard."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0,<1",
+    "uvicorn>=0.30.0,<1",
+    "pydantic>=2.7.0,<3",
+    "PyYAML>=6.0.1,<7",
+    "httpx>=0.27.0,<1",
+]
+
+[project.urls]
+Homepage = "https://github.com/vignesh2396/Agent-Quota-Relay"
+Repository = "https://github.com/vignesh2396/Agent-Quota-Relay"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10",
+    "ruff==0.17.7",
+]
+
+[project.scripts]
+slim-mesh = "slim_mesh.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["slim_mesh*"]
+
+[tool.setuptools.package-data]
+slim_mesh = ["static/*.html"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
