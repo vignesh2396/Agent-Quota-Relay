@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -34,6 +35,7 @@ class RunResult:
     output: str = ""
     error: str = ""
     retry_after_seconds: int | None = None
+    timed_out: bool = False
     model: str = ""
     worker: str = ""
 
@@ -140,8 +142,13 @@ class OpenCodeAdapter(WorkerAdapter):
 
     name = "opencode"
 
-    def __init__(self, binary: str = "opencode") -> None:
+    def __init__(
+        self,
+        binary: str = "opencode",
+        idle_timeout_seconds: int | None = None,
+    ) -> None:
         self.binary = binary
+        self.idle_timeout_seconds = idle_timeout_seconds
 
     def resolve_binary(self) -> str | None:
         return shutil.which(self.binary)
@@ -202,19 +209,36 @@ class OpenCodeAdapter(WorkerAdapter):
         stdout_lines: list[str] = []
         stderr_lines: list[str] = []
         error_events: list[str] = []
+        early_quota_reason: list[str] = []
+        state_lock = threading.Lock()
+        last_output_at = time.monotonic()
+        early_quota_event = threading.Event()
 
         def _drain(stream, sink: list[str], parse_json: bool) -> None:
+            nonlocal last_output_at
             for raw_line in iter(stream.readline, ""):
                 line = raw_line.rstrip("\r\n")
                 sink.append(line)
+                if line.strip():
+                    with state_lock:
+                        last_output_at = time.monotonic()
                 if parse_json:
                     summary, is_err = summarize_opencode_line(line)
                     if is_err and summary:
-                        error_events.append(summary)
+                        with state_lock:
+                            error_events.append(summary)
+                            if is_quota_error(summary):
+                                early_quota_reason.append(summary)
+                                early_quota_event.set()
                     if summary and on_log:
                         on_log(redact_text(summary[:300]))
-                elif line.strip() and on_log:
-                    on_log(redact_text(line.strip()[:300]))
+                elif line.strip():
+                    if is_quota_error(line):
+                        with state_lock:
+                            early_quota_reason.append(line.strip())
+                            early_quota_event.set()
+                    if on_log:
+                        on_log(redact_text(line.strip()[:300]))
             stream.close()
 
         try:
@@ -244,29 +268,81 @@ class OpenCodeAdapter(WorkerAdapter):
         t_out.start()
         t_err.start()
 
-        try:
-            returncode = proc.wait(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
-            t_out.join(timeout=3)
-            t_err.join(timeout=3)
-            return RunResult(
-                status="error",
-                output=truncate_tail("\n".join(stdout_lines), 3000),
-                error=f"OpenCode timed out after {timeout_seconds}s",
-                model=model,
-                worker=self.name,
-            )
+        started_at = time.monotonic()
+        idle_limit = (
+            min(self.idle_timeout_seconds, timeout_seconds)
+            if self.idle_timeout_seconds is not None and self.idle_timeout_seconds > 0
+            else None
+        )
+        timed_out = False
+        timeout_msg = ""
+        early_quota = False
+        returncode: int | None = None
+
+        while True:
+            returncode = proc.poll()
+            if returncode is not None:
+                break
+            if early_quota_event.is_set():
+                try:
+                    returncode = proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc)
+                    returncode = proc.poll()
+                early_quota = True
+                break
+            now = time.monotonic()
+            if (now - started_at) >= timeout_seconds:
+                _kill_process_tree(proc)
+                timed_out = True
+                timeout_msg = f"OpenCode timed out after {timeout_seconds}s"
+                break
+            with state_lock:
+                idle_for = now - last_output_at
+            if idle_limit is not None and idle_for >= idle_limit:
+                _kill_process_tree(proc)
+                timed_out = True
+                timeout_msg = f"OpenCode stalled (no output for {idle_limit}s)"
+                break
+            time.sleep(0.2)
 
         t_out.join(timeout=3)
         t_err.join(timeout=3)
 
+        if timed_out:
+            return RunResult(
+                status="error",
+                output=truncate_tail("\n".join(stdout_lines), 3000),
+                error=timeout_msg,
+                timed_out=True,
+                model=model,
+                worker=self.name,
+            )
+
         combined_stdout = "\n".join(stdout_lines)
         combined_stderr = "\n".join(stderr_lines)
-        combined_err_signals = "\n".join([*error_events, combined_stderr])
+        with state_lock:
+            err_snapshot = list(error_events)
+            early_snapshot = list(early_quota_reason)
+        combined_err_signals = "\n".join(
+            [*err_snapshot, *early_snapshot, combined_stderr]
+        )
         combined_all = f"{combined_err_signals}\n{combined_stdout}"
 
-        if returncode == 0 and not error_events:
+        if early_quota:
+            return RunResult(
+                status="quota_exceeded",
+                output=truncate_tail(combined_stdout, 2000),
+                error=truncate_tail(
+                    combined_err_signals.strip() or "Quota exceeded mid-run",
+                    1000,
+                ),
+                retry_after_seconds=parse_retry_after(combined_err_signals),
+                model=model,
+                worker=self.name,
+            )
+
+        if returncode == 0 and not err_snapshot:
             return RunResult(
                 status="ok",
                 output=truncate_tail(combined_stdout, 4000),

@@ -52,6 +52,7 @@ _TASK_UPDATABLE_COLUMNS = frozenset(
         "has_changes",
         "test_passed",
         "test_output",
+        "handoff_context",
         "last_error",
         "updated_at",
         "started_at",
@@ -148,6 +149,7 @@ class MeshDB:
                     has_changes INTEGER NOT NULL DEFAULT 0,
                     test_passed INTEGER,
                     test_output TEXT NOT NULL DEFAULT '',
+                    handoff_context TEXT NOT NULL DEFAULT '',
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -192,6 +194,14 @@ class MeshDB:
             conn.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('state_version', '0')"
             )
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if "handoff_context" not in cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN handoff_context TEXT NOT NULL DEFAULT ''"
+                )
 
     @staticmethod
     def _bump_version(conn: sqlite3.Connection) -> None:
@@ -395,6 +405,10 @@ class MeshDB:
             updates["last_error"] = truncate_tail(str(updates["last_error"]), 3000)
         if "test_output" in updates and updates["test_output"] is not None:
             updates["test_output"] = truncate_tail(str(updates["test_output"]), 4000)
+        if "handoff_context" in updates and updates["handoff_context"] is not None:
+            updates["handoff_context"] = truncate_tail(
+                redact_text(str(updates["handoff_context"])), 3000
+            )
 
         set_clause = ", ".join(f"{col} = ?" for col in updates)
         params = list(updates.values()) + [task_id]

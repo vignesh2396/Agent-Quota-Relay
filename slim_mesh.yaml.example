@@ -11,6 +11,8 @@ scheduler:
   poll_seconds: 10
   max_retries: 2
   task_timeout_seconds: 600
+  idle_timeout_seconds: 120       # abort stalled run with no output (0 disables)
+  timeout_cooldown_seconds: 120   # short cooldown before retrying timed-out model
   test_timeout_seconds: 120
   cooldown_base_seconds: 300     # 5m -> 15m -> 45m -> capped at 6h
   cooldown_max_seconds: 21600

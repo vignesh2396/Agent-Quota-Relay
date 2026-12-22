@@ -212,6 +212,8 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 | `scheduler.poll_seconds` | `10` | Seconds between scheduler polls when idle. |
 | `scheduler.max_retries` | `2` | Retries for **non-quota** errors (`429` cooldowns do not burn retries). |
 | `scheduler.task_timeout_seconds` | `600` | Max runtime per model attempt before process-tree termination. |
+| `scheduler.idle_timeout_seconds` | `120` | Max silence (no stdout/stderr output) before treating a run as stalled and rotating to the next model (`0` disables). |
+| `scheduler.timeout_cooldown_seconds` | `120` | Short cooldown applied after a timeout/stall before retrying that model. |
 | `scheduler.test_timeout_seconds` | `120` | Max runtime for `test_cmd`. |
 | `scheduler.cooldown_base_seconds` | `300` | Initial cooldown duration (`5m`). |
 | `scheduler.cooldown_max_seconds` | `21600` | Maximum exponential backoff cap (`6h`). |
@@ -244,7 +246,8 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 
 - **Free model retention:** Free OpenCode tiers impose unpublished daily limits and may log or retain prompts upstream. Uncheck **Allow free models** (or pass `--no-free`) for sensitive tasks once you add a paid model with `free: false`.
 - **Secret redaction:** Common API keys and tokens are redacted from stored event logs and error messages before hitting SQLite.
-- **Isolated git worktrees:** Tasks run inside `<target-repo>/.mesh_worktrees/<task_id>` on branch `mesh/<task_id>`, leaving your checked-out working tree untouched until you merge. Creating a task worktree idempotently adds `.mesh_worktrees/` to the target repo's `.git/info/exclude`, and the `.mesh_worktrees/` parent directory is removed once its last task worktree is removed or creation fails.
+- **Isolated git worktrees:** Tasks run inside `<target-repo>/.mesh_worktrees/<task_id>` on branch `mesh/<task_id>`, leaving your checked-out working tree untouched until you merge. Creating a task worktree idempotently adds `.mesh_worktrees/` to the target repo's `.git/info/exclude` (via `git rev-parse --git-path info/exclude`, including linked worktrees), and the `.mesh_worktrees/` parent directory is removed once its last task worktree is removed or creation fails. A post-run containment check flags `CONTAINMENT_VIOLATION` (`FAILED`) if a worker modifies or commits to the main repo directly.
+- **Mid-run failover & handoff:** Structured quota error events and stderr 429s abort immediately instead of waiting for timeout, stalled/timed-out models rotate to the next eligible model with a short cooldown, and partial worktree progress + recent logs are persisted in SQLite (`handoff_context`) for the next model or `WAITING_QUOTA` auto-resume.
 - **Safe test gate:** `test_cmd` executes with `shell=False` via `shlex.split` and is checked against a dangerous-command blocklist before running.
 - **Dirty repo protection:** Merging is blocked cleanly (`409`) if your target repository has uncommitted conflicting state; work stays safe on `mesh/<task_id>`.
 - **Loopback by default:** The dashboard binds to `127.0.0.1:8765`. Set `SLIM_MESH_TOKEN` before exposing it over a LAN or reverse proxy.

@@ -109,3 +109,58 @@ def test_opencode_adapter_streams_logs_and_classifies_429(
     )
     assert cd_res.status == "quota_exceeded"
     assert cd_res.retry_after_seconds == 75
+
+
+def test_opencode_adapter_mid_run_quota_abort_and_idle_stall(
+    tmp_path: Path, monkeypatch, allow_subprocess
+) -> None:
+    import subprocess
+    import time
+
+    allow_subprocess([sys.executable])
+    script = tmp_path / "slow_opencode.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "mode = sys.argv[-1]\n"
+        "if mode == 'quota_hang':\n"
+        "    print(json.dumps({'type': 'error', 'error': {'message': '429 rate limit retry after 30'}}), flush=True)\n"
+        "    time.sleep(30)\n"
+        "elif mode == 'prose_429':\n"
+        "    print(json.dumps({'type': 'text', 'part': {'text': 'Explaining HTTP 429 quota exceeded handling'}}), flush=True)\n"
+        "    print(json.dumps({'type': 'step_finish', 'part': {'reason': 'stop'}}), flush=True)\n"
+        "elif mode == 'stall':\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    class _FakeSubprocAdapter(OpenCodeAdapter):
+        def resolve_binary(self) -> str | None:
+            return sys.executable
+
+    orig_popen = subprocess.Popen
+
+    def _patched_popen(cmd, **kwargs):
+        return orig_popen([cmd[0], str(script), *cmd[1:]], **kwargs)
+
+    monkeypatch.setattr("slim_mesh.workers.subprocess.Popen", _patched_popen)
+
+    # 1. Mid-run structured quota error aborts immediately instead of waiting 15s.
+    adapter = _FakeSubprocAdapter(binary="opencode", idle_timeout_seconds=10)
+    t0 = time.monotonic()
+    res_q = adapter.run_task("quota_hang", "opencode/model-a", tmp_path, 15)
+    assert res_q.status == "quota_exceeded"
+    assert res_q.retry_after_seconds == 30
+    assert (time.monotonic() - t0) < 6.0
+
+    # 2. Normal model prose mentioning 429 must NOT trigger early abort.
+    res_ok = adapter.run_task("prose_429", "opencode/model-a", tmp_path, 10)
+    assert res_ok.status == "ok"
+
+    # 3. Silent hang hits idle_timeout_seconds and returns timed_out=True.
+    stall_adapter = _FakeSubprocAdapter(binary="opencode", idle_timeout_seconds=1)
+    t1 = time.monotonic()
+    res_s = stall_adapter.run_task("stall", "opencode/model-a", tmp_path, 15)
+    assert res_s.status == "error"
+    assert res_s.timed_out is True
+    assert "stalled" in res_s.error
+    assert (time.monotonic() - t1) < 6.0

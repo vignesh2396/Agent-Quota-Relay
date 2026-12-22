@@ -154,7 +154,12 @@
       </div>
       <div>
         <label for="f-test">Optional Test Command</label>
-        <input id="f-test" placeholder="pytest -q" />
+        <input id="f-test" value="python -m pytest tests -q" placeholder="pytest -q" />
+        <div class="row" style="margin-top:4px; gap:6px;">
+          <button type="button" style="padding:2px 8px; font-size:0.72rem;" onclick="document.getElementById('f-test').value='python -m pytest tests -q'">pytest</button>
+          <button type="button" style="padding:2px 8px; font-size:0.72rem;" onclick="document.getElementById('f-test').value='npm test'">npm test</button>
+          <button type="button" style="padding:2px 8px; font-size:0.72rem;" onclick="document.getElementById('f-test').value=''">Clear</button>
+        </div>
       </div>
       <div class="form-grid">
         <div>
@@ -323,6 +328,7 @@ async function selectTask(taskId) {
     <div class="muted">Repo: <code>${esc(task.repo_path)}</code></div>
     ${task.branch_name ? `<div class="muted">Branch: <code>${esc(task.branch_name)}</code></div>` : ""}
     ${task.test_passed !== null ? `<div class="muted">Test Gate: <b>${task.test_passed ? "PASSED" : "FAILED"}</b></div>` : ""}
+    ${task.handoff_context ? `<div class="muted" style="color:var(--warn);">Handoff context saved for next model resume.</div>` : ""}
     ${task.last_error ? `<div class="muted" style="color:var(--bad); margin-top:4px;">Error: ${esc(task.last_error)}</div>` : ""}
     <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Timeline Log</div>
     <div class="events">${evHtml}</div>

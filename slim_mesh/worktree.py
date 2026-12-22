@@ -52,48 +52,92 @@ def _run_git(
     )
 
 
-WORKTREE_ROOT_DIRNAME = ".mesh_worktrees"
-EXCLUDE_ENTRY = f"{WORKTREE_ROOT_DIRNAME}/"
+_WORKTREE_DIR_NAME = ".mesh_worktrees"
+_EXCLUDE_ENTRY = f"{_WORKTREE_DIR_NAME}/"
+_EXCLUDED_WORKTREE_PATTERNS = frozenset(
+    {
+        _WORKTREE_DIR_NAME,
+        f"{_WORKTREE_DIR_NAME}/",
+        f"/{_WORKTREE_DIR_NAME}",
+        f"/{_WORKTREE_DIR_NAME}/",
+    }
+)
 
 
-def _ensure_worktree_root_excluded(repo_root: Path) -> None:
-    """Add the worktree root to the repo's local exclude file, idempotently."""
-    exclude_path = repo_root / ".git" / "info" / "exclude"
-    if exclude_path.is_file():
-        content = exclude_path.read_text(encoding="utf-8")
-        if any(line.strip() == EXCLUDE_ENTRY for line in content.splitlines()):
-            return
-        if content and not content.endswith("\n"):
-            content += "\n"
-        exclude_path.write_text(f"{content}{EXCLUDE_ENTRY}\n", encoding="utf-8")
-        return
-    exclude_path.parent.mkdir(parents=True, exist_ok=True)
-    default_exclude = (
-        "# git ls-files --others --exclude-from=.git/info/exclude\n"
-        "# Lines that start with '#' are comments.\n"
-        "# For a project mostly in C: and .cpp, the following would be a good set of\n"
-        "# exclude patterns (uncomment them if you want to use them):\n"
-        "# *.[oa]\n"
-        "# *~\n"
+def _resolve_info_exclude_path(repo_root: Path) -> Path | None:
+    proc = _run_git(
+        ["rev-parse", "--git-path", "info/exclude"], cwd=repo_root, timeout=10
     )
-    exclude_path.write_text(f"{default_exclude}{EXCLUDE_ENTRY}\n", encoding="utf-8")
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    raw = Path(proc.stdout.strip())
+    return raw if raw.is_absolute() else (repo_root / raw).resolve()
 
 
-def _remove_empty_worktree_root(repo_root: Path) -> None:
-    """Remove the worktree root when it holds no entries left."""
-    wt_root = repo_root / WORKTREE_ROOT_DIRNAME
-    if not wt_root.is_dir():
-        return
+def ensure_local_exclude(
+    repo_root: Path,
+    pattern: str = _EXCLUDE_ENTRY,
+) -> bool:
+    """Idempotently add `.mesh_worktrees/` to the repo's local git info/exclude."""
+    exclude_path = _resolve_info_exclude_path(repo_root)
+    if exclude_path is None:
+        return False
     try:
-        entries = list(wt_root.iterdir())
+        exclude_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = (
+            exclude_path.read_text(encoding="utf-8", errors="replace")
+            if exclude_path.exists()
+            else ""
+        )
+        if any(
+            line.strip() in _EXCLUDED_WORKTREE_PATTERNS
+            for line in existing.splitlines()
+        ):
+            return False
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}{pattern}\n")
+        return True
     except OSError:
-        return
-    if entries:
-        return
+        return False
+
+
+def _remove_empty_worktree_root(wt_root: Path) -> bool:
+    """Remove `.mesh_worktrees/` only if it exists and is completely empty."""
+    if wt_root.name != _WORKTREE_DIR_NAME or not wt_root.is_dir():
+        return False
     try:
         wt_root.rmdir()
+        return True
     except OSError:
-        pass
+        return False
+
+
+def get_repo_snapshot(repo_path: Path | str) -> tuple[str, str]:
+    """Return `(head_sha, tracked_status_porcelain)` for containment checks."""
+    repo_root = Path(repo_path)
+    head_proc = _run_git(["rev-parse", "HEAD"], cwd=repo_root, timeout=10)
+    if head_proc.returncode != 0:
+        return "", ""
+    status_proc = _run_git(
+        ["status", "--porcelain", "--untracked-files=no"],
+        cwd=repo_root,
+        timeout=10,
+    )
+    status_out = status_proc.stdout.strip() if status_proc.returncode == 0 else ""
+    return head_proc.stdout.strip(), status_out
+
+
+def get_worktree_progress(worktree_path: Path | str) -> tuple[str, str]:
+    """Return `(status_short, diff_stat)` inside a task worktree for handoff."""
+    wt = Path(worktree_path)
+    if not wt.is_dir():
+        return "", ""
+    status_proc = _run_git(["status", "--short"], cwd=wt, timeout=10)
+    status_txt = status_proc.stdout.strip() if status_proc.returncode == 0 else ""
+    diff_proc = _run_git(["diff", "--stat"], cwd=wt, timeout=10)
+    diff_txt = diff_proc.stdout.strip() if diff_proc.returncode == 0 else ""
+    return truncate_tail(status_txt, 800), truncate_tail(diff_txt, 800)
 
 
 def resolve_repo_root(repo_path: Path | str) -> Path:
@@ -132,10 +176,10 @@ def create_task_worktree(
 ) -> WorktreeInfo:
     """Create (or reuse) an isolated worktree on branch mesh/<task_id>."""
     repo_root = resolve_repo_root(repo_path)
-    _ensure_worktree_root_excluded(repo_root)
     resolved_base = resolve_base_branch(repo_root, base_branch)
     branch_name = f"mesh/{task_id}"
-    wt_root = repo_root / WORKTREE_ROOT_DIRNAME
+    ensure_local_exclude(repo_root)
+    wt_root = repo_root / _WORKTREE_DIR_NAME
     wt_path = wt_root / task_id
     wt_root.mkdir(parents=True, exist_ok=True)
 
@@ -151,7 +195,6 @@ def create_task_worktree(
     if wt_path.exists():
         shutil.rmtree(wt_path, ignore_errors=True)
         _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
-        _remove_empty_worktree_root(repo_root)
 
     if _branch_exists(repo_root, branch_name):
         proc = _run_git(
@@ -170,7 +213,7 @@ def create_task_worktree(
         if wt_path.exists():
             shutil.rmtree(wt_path, ignore_errors=True)
         _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
-        _remove_empty_worktree_root(repo_root)
+        _remove_empty_worktree_root(wt_root)
         raise RuntimeError(f"Failed to create git worktree for {task_id}: {detail}")
 
     return WorktreeInfo(
@@ -345,7 +388,9 @@ def discard_task_worktree(
         repo_root = resolve_repo_root(repo_path)
     except Exception:
         if worktree_path and Path(worktree_path).exists():
-            shutil.rmtree(Path(worktree_path), ignore_errors=True)
+            wt = Path(worktree_path)
+            shutil.rmtree(wt, ignore_errors=True)
+            _remove_empty_worktree_root(wt.parent)
         return
 
     if worktree_path:
@@ -357,7 +402,7 @@ def discard_task_worktree(
     _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
     if branch_name and _branch_exists(repo_root, branch_name):
         _run_git(["branch", "-D", branch_name], cwd=repo_root, timeout=15)
-    _remove_empty_worktree_root(repo_root)
+    _remove_empty_worktree_root(repo_root / _WORKTREE_DIR_NAME)
 
 
 def merge_task_branch(

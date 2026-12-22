@@ -13,8 +13,11 @@ from slim_mesh.config import MeshConfig, ModelSpec
 from slim_mesh.db import MeshDB
 from slim_mesh.workers import OpenCodeAdapter, WorkerAdapter
 from slim_mesh.worktree import (
+    WorktreeInfo,
     commit_worktree_changes,
     create_task_worktree,
+    get_repo_snapshot,
+    get_worktree_progress,
     merge_task_branch,
     run_test_gate,
 )
@@ -27,6 +30,29 @@ def _fmt_utc(ts: float) -> str:
 def _worker_model_label(worker: str, model_id: str) -> str:
     prefix = f"{worker}/"
     return model_id if model_id.startswith(prefix) else f"{prefix}{model_id}"
+
+
+def _build_worker_prompt(
+    task: dict[str, Any], wt_info: WorktreeInfo, handoff_context: str = ""
+) -> str:
+    isolation = (
+        "[Workspace Isolation - Strict]\n"
+        f"Work, edit files, and run tests ONLY inside: {wt_info.worktree_path}\n"
+        f"Branch: {wt_info.branch_name}\n"
+        f"Do NOT edit, run tests in, or commit to the parent repo ({wt_info.repo_root}).\n"
+        "Do NOT run `git commit` yourself - Agent Quota Relay commits your edits automatically.\n"
+        "Keep execution direct and concise; skip unnecessary multi-agent review workflows.\n"
+    )
+    parts = [isolation, "[Task]\n" + str(task["prompt"]).strip()]
+    if handoff_context.strip():
+        parts.append(
+            "[Continuation Handoff - Resume From Partial Work]\n"
+            "A previous model stopped mid-task inside this same worktree. "
+            "Inspect `git status` and `git diff` first, keep valid partial edits, "
+            "finish only the remaining work, and do NOT repeat completed steps.\n"
+            f"{handoff_context.strip()}"
+        )
+    return "\n\n".join(parts)
 
 
 class MeshScheduler:
@@ -44,7 +70,12 @@ class MeshScheduler:
         self.adapters: list[WorkerAdapter] = (
             list(adapters)
             if adapters is not None
-            else [OpenCodeAdapter(binary=config.opencode.binary)]
+            else [
+                OpenCodeAdapter(
+                    binary=config.opencode.binary,
+                    idle_timeout_seconds=config.scheduler.idle_timeout_seconds,
+                )
+            ]
         )
         self._clock = clock
         self._wake_event = threading.Event()
@@ -70,6 +101,31 @@ class MeshScheduler:
             for model in models:
                 pairs.append((adapter, model))
         return pairs
+
+    def _capture_handoff(
+        self, task_id: str, wt_info: WorktreeInfo, reason: str, prev_model: str
+    ) -> str:
+        wt_status, wt_diff_stat = get_worktree_progress(wt_info.worktree_path)
+        recent_logs = [
+            str(ev["message"]).strip()
+            for ev in self.db.list_events(task_id, limit=200)
+            if str(ev.get("stage", "")).upper() == "LOG"
+            and str(ev.get("message", "")).strip()
+        ][-12:]
+        lines = [
+            f"Previous model: {prev_model}",
+            f"Stop reason: {reason}",
+            f"Worktree status:\n{wt_status or '(clean)'}",
+        ]
+        if wt_diff_stat:
+            lines.append(f"Diff stat:\n{wt_diff_stat}")
+        if recent_logs:
+            lines.append(
+                "Recent log lines:\n" + "\n".join(f"- {ln[:220]}" for ln in recent_logs)
+            )
+        handoff = "\n\n".join(lines)
+        self.db.update_task(task_id, handoff_context=handoff)
+        return handoff
 
     def _park_waiting_quota(
         self,
@@ -170,8 +226,13 @@ class MeshScheduler:
             f"Prepared isolated branch {wt_info.branch_name} at {wt_info.worktree_path}",
         )
 
+        handoff_context = str(task.get("handoff_context") or "")
         last_quota_err = ""
+        last_timeout_err = ""
+        saw_quota = False
+        saw_timeout = False
         for adapter, model in eligible:
+            label = _worker_model_label(adapter.name, model.id)
             self.db.update_task(
                 task_id,
                 assigned_worker=adapter.name,
@@ -180,15 +241,38 @@ class MeshScheduler:
             self.db.add_event(
                 task_id,
                 "RUNNING",
-                f"Dispatching to {_worker_model_label(adapter.name, model.id)}",
+                f"Dispatching to {label}"
+                + (" (with handoff)" if handoff_context.strip() else ""),
             )
+            pre_head, pre_status = get_repo_snapshot(wt_info.repo_root)
+            prompt_text = _build_worker_prompt(task, wt_info, handoff_context)
             result = adapter.run_task(
-                prompt=str(task["prompt"]),
+                prompt=prompt_text,
                 model=model.id,
                 worktree_path=wt_info.worktree_path,
                 timeout_seconds=self.config.scheduler.task_timeout_seconds,
                 on_log=lambda line: self.db.add_event(task_id, "LOG", line),
             )
+            post_head, post_status = get_repo_snapshot(wt_info.repo_root)
+            if pre_head and (post_head != pre_head or post_status != pre_status):
+                changes: list[str] = []
+                if post_head != pre_head:
+                    changes.append(f"HEAD moved {pre_head[:7]} -> {post_head[:7]}")
+                if post_status != pre_status:
+                    changes.append("tracked files changed in main repo")
+                msg = (
+                    f"Containment violation by {label}: "
+                    f"{'; '.join(changes)} "
+                    f"(expected edits only inside {wt_info.worktree_path})."
+                )
+                self.db.update_task(
+                    task_id,
+                    status="FAILED",
+                    last_error=msg,
+                    finished_at=self._clock(),
+                )
+                self.db.add_event(task_id, "CONTAINMENT_VIOLATION", msg, level="error")
+                return {"task_id": task_id, "status": "FAILED", "error": msg}
 
             if result.status == "ok":
                 self.db.clear_model_cooldown(worker=adapter.name, model=model.id)
@@ -203,6 +287,7 @@ class MeshScheduler:
                 )
 
             if result.status == "quota_exceeded":
+                saw_quota = True
                 last_quota_err = result.error or "Quota exceeded"
                 until = self.db.record_model_cooldown(
                     worker=adapter.name,
@@ -212,21 +297,53 @@ class MeshScheduler:
                     error=last_quota_err,
                     retry_after_seconds=result.retry_after_seconds,
                 )
+                handoff_context = self._capture_handoff(
+                    task_id, wt_info, last_quota_err, label
+                )
                 self.db.add_event(
                     task_id,
                     "FAILOVER",
-                    f"{_worker_model_label(adapter.name, model.id)} hit quota limit; cooling down until "
+                    f"{label} hit quota limit; cooling down until "
                     f"{_fmt_utc(until)}. ({last_quota_err})",
+                    level="warn",
+                )
+                continue
+
+            if result.status == "error" and result.timed_out:
+                saw_timeout = True
+                last_timeout_err = result.error or "Timed out"
+                until = self.db.record_model_cooldown(
+                    worker=adapter.name,
+                    model=model.id,
+                    base_seconds=self.config.scheduler.timeout_cooldown_seconds,
+                    max_seconds=self.config.scheduler.cooldown_max_seconds,
+                    error=last_timeout_err,
+                    retry_after_seconds=self.config.scheduler.timeout_cooldown_seconds,
+                )
+                handoff_context = self._capture_handoff(
+                    task_id, wt_info, last_timeout_err, label
+                )
+                self.db.add_event(
+                    task_id,
+                    "FAILOVER",
+                    f"{label} timed out/stalled; rotating to next model "
+                    f"(short cooldown until {_fmt_utc(until)}). ({last_timeout_err})",
                     level="warn",
                 )
                 continue
 
             return self._handle_non_quota_error(
                 task,
-                f"{_worker_model_label(adapter.name, model.id)} failed: {result.error}",
+                f"{label} failed: {result.error}",
             )
 
-        # Every eligible model in this cycle hit quota_exceeded.
+        if saw_timeout and not saw_quota:
+            return self._handle_non_quota_error(
+                task,
+                f"All eligible models timed out or stalled ({last_timeout_err})",
+            )
+
+        # Every eligible model in this cycle hit quota_exceeded (or mixed timeout+quota).
         refreshed = self.db.get_cooldown_map(now=self._clock())
         active_untils = [
             refreshed[(adapter.name, model.id)]
@@ -241,7 +358,7 @@ class MeshScheduler:
         return self._park_waiting_quota(
             task_id,
             earliest,
-            f"All eligible models hit quota limits ({last_quota_err or '429'})",
+            f"All eligible models hit quota limits ({last_quota_err or last_timeout_err or '429'})",
         )
 
     def _finalize_success(
@@ -339,6 +456,7 @@ class MeshScheduler:
             has_changes=commit_res.has_changes,
             test_passed=test_passed,
             test_output=test_output,
+            handoff_context="",
             last_error=last_error,
             finished_at=self._clock(),
             worktree_path="" if final_status == "MERGED" else str(worktree_path),

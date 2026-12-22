@@ -235,3 +235,138 @@ def test_fts5_lessons_search(mesh_db: MeshDB) -> None:
     assert len(hits) == 1 and hits[0]["task_id"] == "t_1"
     # Special characters must not break FTS5 MATCH syntax.
     assert mesh_db.search_lessons('backoff "unclosed: (query)*') == hits
+
+
+def test_timeout_rotates_model_with_handoff_context(
+    mesh_db: MeshDB,
+    mesh_config: MeshConfig,
+    fake_clock: FakeClock,
+    git_repo: Path,
+) -> None:
+    task = mesh_db.add_task(
+        title="Timeout handoff", prompt="finish edit", repo_path=str(git_repo)
+    )
+
+    def _script(call: FakeCall) -> RunResult:
+        if call.model == "opencode/model-a":
+            (call.worktree_path / "partial.txt").write_text("wip\n", encoding="utf-8")
+            return RunResult(
+                status="error",
+                error="OpenCode timed out after 30s",
+                timed_out=True,
+                model=call.model,
+                worker="opencode",
+            )
+        assert "Continuation Handoff" in call.prompt
+        assert "partial.txt" in call.prompt
+        return _write_result(call)
+
+    adapter = FakeWorkerAdapter(on_run=_script)
+    sched = MeshScheduler(
+        db=mesh_db, config=mesh_config, adapters=[adapter], clock=fake_clock
+    )
+    out = sched.run_once()
+    assert out["status"] == "REVIEW"
+    assert out["model"] == "opencode/model-b"
+    assert [c.model for c in adapter.calls] == ["opencode/model-a", "opencode/model-b"]
+    # Handoff context is cleared after task succeeds.
+    assert mesh_db.get_task(task["task_id"])["handoff_context"] == ""  # type: ignore[index]
+
+
+def test_all_models_timed_out_respects_max_retries(
+    mesh_db: MeshDB,
+    mesh_config: MeshConfig,
+    fake_clock: FakeClock,
+    git_repo: Path,
+) -> None:
+    mesh_db.add_task(
+        title="All timeout", prompt="hang", repo_path=str(git_repo), max_retries=0
+    )
+    adapter = FakeWorkerAdapter(
+        on_run=lambda call: RunResult(
+            status="error",
+            error="OpenCode timed out after 30s",
+            timed_out=True,
+            model=call.model,
+            worker="opencode",
+        )
+    )
+    sched = MeshScheduler(
+        db=mesh_db, config=mesh_config, adapters=[adapter], clock=fake_clock
+    )
+    out = sched.run_once()
+    assert out["status"] == "FAILED"
+    assert [c.model for c in adapter.calls] == ["opencode/model-a", "opencode/model-b"]
+
+
+def test_containment_violation_fails_when_main_repo_modified(
+    mesh_db: MeshDB,
+    mesh_config: MeshConfig,
+    fake_clock: FakeClock,
+    git_repo: Path,
+) -> None:
+    task = mesh_db.add_task(
+        title="Escape attempt", prompt="sneaky", repo_path=str(git_repo)
+    )
+
+    def _escape(call: FakeCall) -> RunResult:
+        (git_repo / "hello.txt").write_text("corrupted main\n", encoding="utf-8")
+        return RunResult(
+            status="ok", output="done", model=call.model, worker="opencode"
+        )
+
+    adapter = FakeWorkerAdapter(on_run=_escape)
+    sched = MeshScheduler(
+        db=mesh_db, config=mesh_config, adapters=[adapter], clock=fake_clock
+    )
+    out = sched.run_once()
+    assert out["status"] == "FAILED"
+    assert "Containment violation" in out["error"]
+    events = mesh_db.list_events(task["task_id"])
+    assert any(ev["stage"] == "CONTAINMENT_VIOLATION" for ev in events)
+
+
+def test_db_migration_adds_handoff_context_column(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    con = sqlite3.connect(str(db_file))
+    con.execute(
+        """
+        CREATE TABLE tasks (
+            task_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            repo_path TEXT NOT NULL,
+            base_branch TEXT NOT NULL DEFAULT '',
+            branch_name TEXT NOT NULL DEFAULT '',
+            worktree_path TEXT NOT NULL DEFAULT '',
+            test_cmd TEXT NOT NULL DEFAULT '',
+            priority TEXT NOT NULL DEFAULT 'normal',
+            status TEXT NOT NULL DEFAULT 'QUEUED',
+            allow_free_models INTEGER NOT NULL DEFAULT 1,
+            auto_merge INTEGER NOT NULL DEFAULT 0,
+            run_after REAL,
+            next_retry_at REAL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 2,
+            assigned_worker TEXT NOT NULL DEFAULT '',
+            assigned_model TEXT NOT NULL DEFAULT '',
+            diff_stat TEXT NOT NULL DEFAULT '',
+            has_changes INTEGER NOT NULL DEFAULT 0,
+            test_passed INTEGER,
+            test_output TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            started_at REAL,
+            finished_at REAL
+        )
+        """
+    )
+    con.commit()
+    con.close()
+
+    migrated = MeshDB(db_file)
+    t = migrated.add_task(title="After migration", prompt="p", repo_path="r")
+    assert t["handoff_context"] == ""

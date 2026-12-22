@@ -98,42 +98,93 @@ def test_discard_worktree_removes_branch_and_dir(git_repo: Path) -> None:
 
 
 def _exclude_lines(exclude_path: Path) -> list[str]:
-    content = exclude_path.read_text(encoding="utf-8")
+    content = exclude_path.read_text(encoding="utf-8", errors="replace")
     return [line.strip() for line in content.splitlines()]
 
 
-def test_task_worktree_root_added_to_git_exclude(git_repo: Path) -> None:
-    create_task_worktree(git_repo, "t_exclude", base_branch="main")
+def test_task_worktree_root_added_to_git_exclude_idempotently(git_repo: Path) -> None:
     exclude_path = git_repo / ".git" / "info" / "exclude"
-    assert exclude_path.is_file()
-    assert _exclude_lines(exclude_path).count(".mesh_worktrees/") == 1
+    exclude_path.write_text("# header without newline", encoding="utf-8")
+    gitignore = git_repo / ".gitignore"
+    assert not gitignore.exists()
 
-    # Idempotent: creating another task must not duplicate the exclude entry.
+    create_task_worktree(git_repo, "t_exclude", base_branch="main")
+    assert exclude_path.is_file()
+    lines = _exclude_lines(exclude_path)
+    assert lines[0] == "# header without newline"
+    assert lines.count(".mesh_worktrees/") == 1
+    assert not gitignore.exists()
+
+    # Main repo stays completely clean (no untracked .mesh_worktrees/).
+    st = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(git_repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert st.stdout.strip() == ""
+
+    # Idempotent across subsequent tasks.
     create_task_worktree(git_repo, "t_exclude2", base_branch="main")
     assert _exclude_lines(exclude_path).count(".mesh_worktrees/") == 1
 
-
-def test_discard_last_task_worktree_removes_parent(git_repo: Path) -> None:
-    wt = create_task_worktree(git_repo, "t_cleanup", base_branch="main")
-    assert (git_repo / ".mesh_worktrees").is_dir()
-    discard_task_worktree(git_repo, wt.branch_name, wt.worktree_path)
-    assert not wt.worktree_path.exists()
-    assert not (git_repo / ".mesh_worktrees").exists()
+    # Alternate exclude spellings must not trigger duplicate entries.
+    for existing_pattern in ("/.mesh_worktrees/", ".mesh_worktrees"):
+        exclude_path.write_text(f"{existing_pattern}\n", encoding="utf-8")
+        create_task_worktree(git_repo, "t_exclude3", base_branch="main")
+        assert _exclude_lines(exclude_path) == [existing_pattern]
 
 
-def test_failed_task_worktree_creation_removes_empty_parent(
-    git_repo: Path, monkeypatch
+def test_discard_keeps_parent_with_sibling_then_removes_when_empty(
+    git_repo: Path,
 ) -> None:
-    import slim_mesh.worktree as worktree_module
+    wt1 = create_task_worktree(git_repo, "t_one", base_branch="main")
+    wt2 = create_task_worktree(git_repo, "t_two", base_branch="main")
+    wt_root = git_repo / ".mesh_worktrees"
+    assert wt_root.is_dir()
 
-    real_run_git = worktree_module._run_git
+    discard_task_worktree(git_repo, wt1.branch_name, wt1.worktree_path)
+    assert not wt1.worktree_path.exists()
+    assert wt2.worktree_path.is_dir()
+    assert wt_root.is_dir()
 
-    def fake_run_git(args: list[str], cwd: Path, timeout: int = 30):
-        if args[:2] == ["worktree", "add"]:
-            return subprocess.CompletedProcess(args, 1, "", "fatal: simulated failure")
-        return real_run_git(args, cwd=cwd, timeout=timeout)
+    discard_task_worktree(git_repo, wt2.branch_name, wt2.worktree_path)
+    assert not wt2.worktree_path.exists()
+    assert not wt_root.exists()
 
-    monkeypatch.setattr(worktree_module, "_run_git", fake_run_git)
+
+def test_failed_task_worktree_creation_removes_empty_parent(git_repo: Path) -> None:
     with pytest.raises(RuntimeError):
-        create_task_worktree(git_repo, "t_fail", base_branch="main")
+        create_task_worktree(git_repo, "t_fail", base_branch="no-such-branch-xyz")
     assert not (git_repo / ".mesh_worktrees").exists()
+
+
+def test_create_worktree_in_linked_git_worktree(git_repo: Path, tmp_path: Path) -> None:
+    linked = tmp_path / "linked_repo"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "linked-branch", str(linked), "main"],
+        cwd=str(git_repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    # In a linked worktree `.git` is a file, not a directory.
+    assert (linked / ".git").is_file()
+
+    wt = create_task_worktree(linked, "t_linked", base_branch="linked-branch")
+    common_exclude = git_repo / ".git" / "info" / "exclude"
+    assert ".mesh_worktrees/" in _exclude_lines(common_exclude)
+
+    discard_task_worktree(linked, wt.branch_name, wt.worktree_path)
+    assert not (linked / ".mesh_worktrees").exists()
+
+
+def test_discard_worktree_fallback_removes_empty_parent(tmp_path: Path) -> None:
+    non_repo = tmp_path / "deleted_repo"
+    wt_root = non_repo / ".mesh_worktrees"
+    wt_path = wt_root / "t_gone"
+    wt_path.mkdir(parents=True)
+    discard_task_worktree(non_repo, "mesh/t_gone", wt_path)
+    assert not wt_path.exists()
+    assert not wt_root.exists()
