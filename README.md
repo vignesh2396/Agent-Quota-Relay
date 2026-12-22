@@ -244,7 +244,7 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 
 - **Free model retention:** Free OpenCode tiers impose unpublished daily limits and may log or retain prompts upstream. Uncheck **Allow free models** (or pass `--no-free`) for sensitive tasks once you add a paid model with `free: false`.
 - **Secret redaction:** Common API keys and tokens are redacted from stored event logs and error messages before hitting SQLite.
-- **Isolated git worktrees:** Tasks run inside `<target-repo>/.mesh_worktrees/<task_id>` on branch `mesh/<task_id>`, leaving your checked-out working tree untouched until you merge.
+- **Isolated git worktrees:** Tasks run inside `<target-repo>/.mesh_worktrees/<task_id>` on branch `mesh/<task_id>`, leaving your checked-out working tree untouched until you merge. Creating a task worktree idempotently adds `.mesh_worktrees/` to the target repo's `.git/info/exclude`, and the `.mesh_worktrees/` parent directory is removed once its last task worktree is removed or creation fails.
 - **Safe test gate:** `test_cmd` executes with `shell=False` via `shlex.split` and is checked against a dangerous-command blocklist before running.
 - **Dirty repo protection:** Merging is blocked cleanly (`409`) if your target repository has uncommitted conflicting state; work stays safe on `mesh/<task_id>`.
 - **Loopback by default:** The dashboard binds to `127.0.0.1:8765`. Set `SLIM_MESH_TOKEN` before exposing it over a LAN or reverse proxy.
