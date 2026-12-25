@@ -211,6 +211,7 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 | `server.port` | `8765` | Change if another local service uses `8765`. |
 | `scheduler.poll_seconds` | `10` | Seconds between scheduler polls when idle. |
 | `scheduler.max_retries` | `2` | Retries for **non-quota** errors (`429` cooldowns do not burn retries). |
+| `scheduler.max_concurrency` | `3` | Maximum parallel tasks/subtasks running simultaneously across distinct models. |
 | `scheduler.task_timeout_seconds` | `600` | Max runtime per model attempt before process-tree termination. |
 | `scheduler.idle_timeout_seconds` | `120` | Max silence (no stdout/stderr output) before treating a run as stalled and rotating to the next model (`0` disables). |
 | `scheduler.timeout_cooldown_seconds` | `120` | Short cooldown applied after a timeout/stall before retrying that model. |
@@ -236,6 +237,8 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 | `GET /api/tasks`, `POST /api/tasks` | List or create tasks |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/diff` | Task details, event timeline, and git diff |
 | `POST /api/tasks/{id}/{merge,discard,retry,cancel}` | Task lifecycle actions |
+| `POST /api/tasks/split`, `POST /api/tasks/plan` | Queue parallel subtasks + auto-combine task, or generate an AI split preview |
+| `GET /api/models`, `POST /api/models/{toggle,demote,rotation/reset}` | Model rotation order, telemetry counts, disable/enable toggle, and reset |
 | `GET /api/cooldowns`, `POST /api/cooldowns/clear` | Inspect or clear cooldowns |
 | `POST /api/runner/trigger` | Immediately wake and run one scheduler cycle |
 | `GET /api/lessons?q=...` | Full-text search (SQLite FTS5) over past task summaries |

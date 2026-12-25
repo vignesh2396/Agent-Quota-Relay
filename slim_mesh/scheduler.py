@@ -1,24 +1,29 @@
-"""Quota-aware scheduler loop with multi-model failover and WAITING_QUOTA auto-resume."""
+"""Quota-aware parallel scheduler with persistent rotation, failover, and DAG combine."""
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from slim_mesh.config import MeshConfig, ModelSpec
 from slim_mesh.db import MeshDB
-from slim_mesh.workers import OpenCodeAdapter, WorkerAdapter
+from slim_mesh.workers import OpenCodeAdapter, WorkerAdapter, summarize_opencode_line
 from slim_mesh.worktree import (
     WorktreeInfo,
     commit_worktree_changes,
     create_task_worktree,
     get_repo_snapshot,
     get_worktree_progress,
+    merge_branches_into_worktree,
     merge_task_branch,
+    resolve_repo_root,
     run_test_gate,
 )
 
@@ -33,7 +38,10 @@ def _worker_model_label(worker: str, model_id: str) -> str:
 
 
 def _build_worker_prompt(
-    task: dict[str, Any], wt_info: WorktreeInfo, handoff_context: str = ""
+    task: dict[str, Any],
+    wt_info: WorktreeInfo,
+    handoff_context: str = "",
+    prompt_override: str | None = None,
 ) -> str:
     isolation = (
         "[Workspace Isolation - Strict]\n"
@@ -43,7 +51,12 @@ def _build_worker_prompt(
         "Do NOT run `git commit` yourself - Agent Quota Relay commits your edits automatically.\n"
         "Keep execution direct and concise; skip unnecessary multi-agent review workflows.\n"
     )
-    parts = [isolation, "[Task]\n" + str(task["prompt"]).strip()]
+    body = (
+        prompt_override.strip()
+        if prompt_override is not None
+        else str(task["prompt"]).strip()
+    )
+    parts = [isolation, "[Task]\n" + body]
     if handoff_context.strip():
         parts.append(
             "[Continuation Handoff - Resume From Partial Work]\n"
@@ -55,8 +68,74 @@ def _build_worker_prompt(
     return "\n\n".join(parts)
 
 
+def _extract_assistant_text(raw_output: str) -> str:
+    """Extract concatenated text blocks from OpenCode JSONL, or return raw text."""
+    chunks: list[str] = []
+    saw_event = False
+    for line in (raw_output or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and "type" in payload:
+            saw_event = True
+            if str(payload.get("type") or "").lower() == "text":
+                txt, _is_err = summarize_opencode_line(stripped)
+                if txt:
+                    chunks.append(txt)
+    if saw_event and chunks:
+        return "\n".join(chunks)
+    return raw_output or ""
+
+
+def _parse_subtask_plan(raw_output: str) -> list[dict[str, str]]:
+    """Parse 2-8 `{title, prompt}` subtask objects from model output."""
+    text = _extract_assistant_text(raw_output).strip()
+    if not text:
+        raise ValueError("Planner returned empty output.")
+
+    candidates: list[str] = [text]
+    for match in re.finditer(r"```(?:json)?\s*(.*?)```", text, flags=re.DOTALL):
+        candidates.append(match.group(1).strip())
+    arr_start = text.find("[")
+    arr_end = text.rfind("]")
+    if arr_start != -1 and arr_end > arr_start:
+        candidates.append(text[arr_start : arr_end + 1])
+
+    parsed: Any = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("subtasks"), list):
+            parsed = obj["subtasks"]
+            break
+        if isinstance(obj, list):
+            parsed = obj
+            break
+
+    if parsed is None:
+        raise ValueError("Planner output did not contain a valid JSON subtask array.")
+
+    subtasks: list[dict[str, str]] = []
+    for item in parsed[:8]:
+        if not isinstance(item, dict):
+            continue
+        st_title = str(item.get("title") or "").strip()
+        st_prompt = str(item.get("prompt") or "").strip()
+        if st_title and st_prompt:
+            subtasks.append({"title": st_title[:200], "prompt": st_prompt[:10000]})
+    if len(subtasks) < 2:
+        raise ValueError("Planner must propose at least 2 valid subtasks.")
+    return subtasks
+
+
 class MeshScheduler:
-    """Claims queued tasks, runs OpenCode in isolated worktrees, handles cooldowns."""
+    """Claims ready tasks, rotates models, runs parallel DAGs, and handles cooldowns."""
 
     def __init__(
         self,
@@ -79,9 +158,25 @@ class MeshScheduler:
         )
         self._clock = clock
         self._wake_event = threading.Event()
-        self._cycle_lock = threading.Lock()
-        self.active_task_id: str | None = None
+        self._state_lock = threading.Lock()
+        self._active_tasks: dict[str, str] = {}
+        self._reserved_models: dict[str, tuple[str, str]] = {}
         self.last_cycle_at: float | None = None
+
+    @property
+    def active_task_id(self) -> str | None:
+        with self._state_lock:
+            return next(iter(self._active_tasks), None)
+
+    @property
+    def active_task_ids(self) -> list[str]:
+        with self._state_lock:
+            return list(self._active_tasks)
+
+    @property
+    def reserved_models(self) -> dict[str, tuple[str, str]]:
+        with self._state_lock:
+            return dict(self._reserved_models)
 
     def wake(self) -> None:
         """Interrupt scheduler sleep so newly queued tasks or cleared cooldowns run."""
@@ -90,17 +185,55 @@ class MeshScheduler:
     def start_recovery(self) -> list[str]:
         return self.db.recover_orphaned_running_tasks()
 
-    def _candidate_pairs(
-        self, allow_free_models: bool
-    ) -> list[tuple[WorkerAdapter, ModelSpec]]:
-        models = [
-            m for m in self.config.opencode.models if allow_free_models or not m.free
+    def _worker_model_specs(self) -> list[tuple[str, str, bool]]:
+        return [
+            (adapter.name, m.id, m.free)
+            for adapter in self.adapters
+            for m in self.config.opencode.models
         ]
+
+    def _candidate_pairs(
+        self,
+        allow_free_models: bool,
+        now: float | None = None,
+    ) -> list[tuple[WorkerAdapter, ModelSpec]]:
+        adapter_map = {adapter.name: adapter for adapter in self.adapters}
+        rows = self.db.list_models_with_stats(self._worker_model_specs(), now=now)
         pairs: list[tuple[WorkerAdapter, ModelSpec]] = []
-        for adapter in self.adapters:
-            for model in models:
-                pairs.append((adapter, model))
+        for row in rows:
+            if row["disabled"]:
+                continue
+            if row["free"] and not allow_free_models:
+                continue
+            adapter = adapter_map.get(str(row["worker"]))
+            if adapter is None:
+                continue
+            pairs.append((adapter, ModelSpec(id=str(row["model"]), free=row["free"])))
         return pairs
+
+    def _reserve_next_model(
+        self,
+        task_id: str,
+        ordered: list[tuple[WorkerAdapter, ModelSpec]],
+        cooldowns: dict[tuple[str, str], float],
+        tried: set[tuple[str, str]],
+    ) -> tuple[WorkerAdapter, ModelSpec] | None:
+        with self._state_lock:
+            busy = {key for tid, key in self._reserved_models.items() if tid != task_id}
+            for adapter, model in ordered:
+                key = (adapter.name, model.id)
+                if key in tried or key in cooldowns or key in busy:
+                    continue
+                self._reserved_models[task_id] = key
+                self._active_tasks[task_id] = _worker_model_label(
+                    adapter.name, model.id
+                )
+                return adapter, model
+        return None
+
+    def _release_model(self, task_id: str) -> None:
+        with self._state_lock:
+            self._reserved_models.pop(task_id, None)
 
     def _capture_handoff(
         self, task_id: str, wt_info: WorktreeInfo, reason: str, prev_model: str
@@ -152,33 +285,106 @@ class MeshScheduler:
         }
 
     def run_once(self) -> dict[str, Any]:
-        """Run one deterministic claim -> failover -> test -> commit cycle."""
-        if not self._cycle_lock.acquire(blocking=False):
-            return {"status": "busy", "active_task_id": self.active_task_id}
-        try:
-            now = self._clock()
-            self.last_cycle_at = now
-            task = self.db.claim_next_task(now=now)
-            if task is None:
-                return {"status": "idle"}
+        """Run one deterministic claim -> execute -> test -> commit cycle."""
+        now = self._clock()
+        self.last_cycle_at = now
+        with self._state_lock:
+            active_ids = set(self._active_tasks)
+        task = self.db.claim_next_task(now=now, exclude_task_ids=active_ids)
+        if task is None:
+            return {"status": "idle"}
 
-            task_id = str(task["task_id"])
-            self.active_task_id = task_id
-            try:
-                return self._execute_task(task, now)
-            finally:
-                self.active_task_id = None
+        task_id = str(task["task_id"])
+        with self._state_lock:
+            self._active_tasks[task_id] = "starting"
+        try:
+            return self._execute_task(task, now)
         finally:
-            self._cycle_lock.release()
+            with self._state_lock:
+                self._reserved_models.pop(task_id, None)
+                self._active_tasks.pop(task_id, None)
 
     def _execute_task(self, task: dict[str, Any], now: float) -> dict[str, Any]:
+        if str(task.get("task_kind") or "single") == "combine":
+            return self._execute_combine_task(task, now)
+        return self._execute_worker_task(task, now)
+
+    def _execute_combine_task(self, task: dict[str, Any], now: float) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        try:
+            wt_info = create_task_worktree(
+                repo_path=task["repo_path"],
+                task_id=task_id,
+                base_branch=str(task.get("base_branch") or ""),
+            )
+        except Exception as exc:
+            return self._handle_non_quota_error(task, f"Combine worktree error: {exc}")
+
+        self.db.update_task(
+            task_id,
+            base_branch=wt_info.base_branch,
+            branch_name=wt_info.branch_name,
+            worktree_path=str(wt_info.worktree_path),
+        )
+        deps = self.db.get_tasks_by_ids(list(task.get("depends_on") or []))
+        branches = [
+            str(d["branch_name"])
+            for d in deps
+            if d.get("branch_name") and d.get("has_changes")
+        ]
+        all_clean, conflicts, merge_msg = merge_branches_into_worktree(
+            wt_info.worktree_path, branches
+        )
+        if all_clean:
+            self.db.add_event(task_id, "COMBINE", merge_msg)
+            return self._finalize_success(
+                task=task,
+                worker="combine",
+                model_id="git-merge",
+                repo_root=wt_info.repo_root,
+                base_branch=wt_info.base_branch,
+                branch_name=wt_info.branch_name,
+                worktree_path=wt_info.worktree_path,
+                record_model_completion=False,
+            )
+
+        self.db.add_event(
+            task_id,
+            "COMBINE",
+            f"Auto-merge conflict detected; invoking model to integrate: {merge_msg}",
+            level="warn",
+        )
+        dep_summary = "\n".join(
+            f"- {d['task_id']} ({d['title']}): branch={d.get('branch_name') or '-'} "
+            f"diff_stat={d.get('diff_stat') or '(none)'}"
+            for d in deps
+        )
+        conflict_prompt = (
+            f"Combine subtask outputs for: {task['title']}\n\n"
+            f"Overall goal:\n{task['prompt']}\n\n"
+            f"Subtasks:\n{dep_summary}\n\n"
+            f"Clean merges already applied where possible. Remaining conflict details:\n{merge_msg}\n"
+            f"Inspect each conflicting branch ({', '.join(conflicts)}) with "
+            f"`git diff {wt_info.base_branch}...<branch>` and apply the combined changes cleanly "
+            f"inside this worktree."
+        )
+        return self._run_with_failover(
+            task=task,
+            wt_info=wt_info,
+            now=now,
+            prompt_override=conflict_prompt,
+        )
+
+    def _execute_worker_task(self, task: dict[str, Any], now: float) -> dict[str, Any]:
         task_id = str(task["task_id"])
         allow_free = bool(task["allow_free_models"])
-        all_pairs = self._candidate_pairs(allow_free_models=allow_free)
-        if not all_pairs:
+        ordered = self._candidate_pairs(allow_free_models=allow_free, now=now)
+        if not ordered:
             msg = (
                 "allow_free_models=False but no paid models are configured "
                 "under opencode.models."
+                if not allow_free
+                else "No enabled models available (all models are disabled)."
             )
             self.db.update_task(
                 task_id,
@@ -190,20 +396,33 @@ class MeshScheduler:
             return {"task_id": task_id, "status": "FAILED", "error": msg}
 
         cooldowns = self.db.get_cooldown_map(now=now)
-        eligible = [
+        ready = [
             (adapter, model)
-            for adapter, model in all_pairs
+            for adapter, model in ordered
             if (adapter.name, model.id) not in cooldowns
         ]
-        if not eligible:
+        if not ready:
             earliest = min(
-                cooldowns[(adapter.name, model.id)] for adapter, model in all_pairs
+                cooldowns[(adapter.name, model.id)] for adapter, model in ordered
             )
             return self._park_waiting_quota(
                 task_id,
                 earliest,
                 "All eligible models are currently in quota cooldown",
             )
+
+        with self._state_lock:
+            busy = {key for tid, key in self._reserved_models.items() if tid != task_id}
+            has_free_slot = any(
+                (adapter.name, model.id) not in busy for adapter, model in ready
+            )
+        if not has_free_slot:
+            self.db.update_task(task_id, status="QUEUED")
+            return {
+                "task_id": task_id,
+                "status": "QUEUED",
+                "reason": "all_models_busy",
+            }
 
         try:
             wt_info = create_task_worktree(
@@ -225,13 +444,64 @@ class MeshScheduler:
             "WORKTREE",
             f"Prepared isolated branch {wt_info.branch_name} at {wt_info.worktree_path}",
         )
+        return self._run_with_failover(task=task, wt_info=wt_info, now=now)
 
+    def _run_with_failover(
+        self,
+        *,
+        task: dict[str, Any],
+        wt_info: WorktreeInfo,
+        now: float,
+        prompt_override: str | None = None,
+    ) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        allow_free = bool(task["allow_free_models"])
         handoff_context = str(task.get("handoff_context") or "")
         last_quota_err = ""
         last_timeout_err = ""
         saw_quota = False
         saw_timeout = False
-        for adapter, model in eligible:
+        tried: set[tuple[str, str]] = set()
+
+        while True:
+            cur_now = self._clock()
+            ordered = self._candidate_pairs(allow_free_models=allow_free, now=cur_now)
+            if not ordered:
+                msg = (
+                    "allow_free_models=False but no paid models are configured "
+                    "under opencode.models."
+                    if not allow_free
+                    else "No enabled models available (all models are disabled)."
+                )
+                self.db.update_task(
+                    task_id,
+                    status="FAILED",
+                    last_error=msg,
+                    finished_at=cur_now,
+                )
+                self.db.add_event(task_id, "FAILED", msg, level="error")
+                return {"task_id": task_id, "status": "FAILED", "error": msg}
+
+            cooldowns = self.db.get_cooldown_map(now=cur_now)
+            picked = self._reserve_next_model(task_id, ordered, cooldowns, tried)
+            if picked is None:
+                untried_ready = [
+                    (a, m)
+                    for a, m in ordered
+                    if (a.name, m.id) not in tried and (a.name, m.id) not in cooldowns
+                ]
+                if untried_ready and not tried:
+                    self.db.update_task(task_id, status="QUEUED")
+                    return {
+                        "task_id": task_id,
+                        "status": "QUEUED",
+                        "reason": "all_models_busy",
+                    }
+                break
+
+            adapter, model = picked
+            key = (adapter.name, model.id)
+            tried.add(key)
             label = _worker_model_label(adapter.name, model.id)
             self.db.update_task(
                 task_id,
@@ -245,14 +515,22 @@ class MeshScheduler:
                 + (" (with handoff)" if handoff_context.strip() else ""),
             )
             pre_head, pre_status = get_repo_snapshot(wt_info.repo_root)
-            prompt_text = _build_worker_prompt(task, wt_info, handoff_context)
-            result = adapter.run_task(
-                prompt=prompt_text,
-                model=model.id,
-                worktree_path=wt_info.worktree_path,
-                timeout_seconds=self.config.scheduler.task_timeout_seconds,
-                on_log=lambda line: self.db.add_event(task_id, "LOG", line),
+            prompt_text = _build_worker_prompt(
+                task, wt_info, handoff_context, prompt_override=prompt_override
             )
+            t0 = time.monotonic()
+            try:
+                result = adapter.run_task(
+                    prompt=prompt_text,
+                    model=model.id,
+                    worktree_path=wt_info.worktree_path,
+                    timeout_seconds=self.config.scheduler.task_timeout_seconds,
+                    on_log=lambda line: self.db.add_event(task_id, "LOG", line),
+                )
+            finally:
+                duration = max(0.0, time.monotonic() - t0)
+                self._release_model(task_id)
+
             post_head, post_status = get_repo_snapshot(wt_info.repo_root)
             if pre_head and (post_head != pre_head or post_status != pre_status):
                 changes: list[str] = []
@@ -265,6 +543,14 @@ class MeshScheduler:
                     f"{'; '.join(changes)} "
                     f"(expected edits only inside {wt_info.worktree_path})."
                 )
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="error",
+                    duration_seconds=duration,
+                    error=msg,
+                    demote=True,
+                )
                 self.db.update_task(
                     task_id,
                     status="FAILED",
@@ -275,6 +561,13 @@ class MeshScheduler:
                 return {"task_id": task_id, "status": "FAILED", "error": msg}
 
             if result.status == "ok":
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="ok",
+                    duration_seconds=duration,
+                    demote=False,
+                )
                 self.db.clear_model_cooldown(worker=adapter.name, model=model.id)
                 return self._finalize_success(
                     task=task,
@@ -289,6 +582,14 @@ class MeshScheduler:
             if result.status == "quota_exceeded":
                 saw_quota = True
                 last_quota_err = result.error or "Quota exceeded"
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="quota_exceeded",
+                    duration_seconds=duration,
+                    error=last_quota_err,
+                    demote=True,
+                )
                 until = self.db.record_model_cooldown(
                     worker=adapter.name,
                     model=model.id,
@@ -303,7 +604,7 @@ class MeshScheduler:
                 self.db.add_event(
                     task_id,
                     "FAILOVER",
-                    f"{label} hit quota limit; cooling down until "
+                    f"{label} hit quota limit; moved to queue back and cooling down until "
                     f"{_fmt_utc(until)}. ({last_quota_err})",
                     level="warn",
                 )
@@ -312,6 +613,14 @@ class MeshScheduler:
             if result.status == "error" and result.timed_out:
                 saw_timeout = True
                 last_timeout_err = result.error or "Timed out"
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="timeout",
+                    duration_seconds=duration,
+                    error=last_timeout_err,
+                    demote=True,
+                )
                 until = self.db.record_model_cooldown(
                     worker=adapter.name,
                     model=model.id,
@@ -326,12 +635,20 @@ class MeshScheduler:
                 self.db.add_event(
                     task_id,
                     "FAILOVER",
-                    f"{label} timed out/stalled; rotating to next model "
+                    f"{label} timed out/stalled; moved to queue back and rotating "
                     f"(short cooldown until {_fmt_utc(until)}). ({last_timeout_err})",
                     level="warn",
                 )
                 continue
 
+            self.db.record_model_attempt(
+                worker=adapter.name,
+                model=model.id,
+                outcome="error",
+                duration_seconds=duration,
+                error=result.error or "Worker failed",
+                demote=True,
+            )
             return self._handle_non_quota_error(
                 task,
                 f"{label} failed: {result.error}",
@@ -343,23 +660,145 @@ class MeshScheduler:
                 f"All eligible models timed out or stalled ({last_timeout_err})",
             )
 
-        # Every eligible model in this cycle hit quota_exceeded (or mixed timeout+quota).
-        refreshed = self.db.get_cooldown_map(now=self._clock())
+        final_now = self._clock()
+        all_enabled = self._candidate_pairs(allow_free_models=allow_free, now=final_now)
+        refreshed = self.db.get_cooldown_map(now=final_now)
         active_untils = [
             refreshed[(adapter.name, model.id)]
-            for adapter, model in all_pairs
+            for adapter, model in all_enabled
             if (adapter.name, model.id) in refreshed
         ]
         earliest = (
             min(active_untils)
             if active_untils
-            else self._clock() + self.config.scheduler.cooldown_base_seconds
+            else final_now + self.config.scheduler.cooldown_base_seconds
         )
         return self._park_waiting_quota(
             task_id,
             earliest,
             f"All eligible models hit quota limits ({last_quota_err or last_timeout_err or '429'})",
         )
+
+    def plan_subtasks(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        repo_path: str,
+        allow_free_models: bool = True,
+    ) -> dict[str, Any]:
+        """Use the top healthy model to propose 2-5 independent subtasks as JSON."""
+        repo_root = resolve_repo_root(repo_path)
+        now = self._clock()
+        ordered = self._candidate_pairs(allow_free_models=allow_free_models, now=now)
+        cooldowns = self.db.get_cooldown_map(now=now)
+        eligible = [
+            (adapter, model)
+            for adapter, model in ordered
+            if (adapter.name, model.id) not in cooldowns
+        ]
+        if not eligible:
+            raise RuntimeError(
+                "No enabled, non-cooling-down models available to plan subtasks."
+            )
+
+        planner_prompt = (
+            "[Read-Only Planning Request]\n"
+            "Do NOT create, modify, or delete any files and do NOT run git commit.\n"
+            f"Break this task for repository `{repo_root}` into 2 to 5 independent, "
+            "non-overlapping parallel coding subtasks that can be executed on separate "
+            "branches and merged cleanly afterward.\n\n"
+            "Return ONLY a valid JSON array (no extra prose) matching:\n"
+            '[{"title": "short title", "prompt": "exact scoped instructions"}]\n\n'
+            f"Task Title: {title.strip()}\n"
+            f"Task Goal:\n{prompt.strip()}"
+        )
+
+        last_err = ""
+        pre_head, pre_status = get_repo_snapshot(repo_root)
+        for adapter, model in eligible:
+            label = _worker_model_label(adapter.name, model.id)
+            t0 = time.monotonic()
+            res = adapter.run_task(
+                prompt=planner_prompt,
+                model=model.id,
+                worktree_path=repo_root,
+                timeout_seconds=min(self.config.scheduler.task_timeout_seconds, 180),
+            )
+            dur = max(0.0, time.monotonic() - t0)
+            post_head, post_status = get_repo_snapshot(repo_root)
+            if pre_head and (post_head != pre_head or post_status != pre_status):
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="error",
+                    duration_seconds=dur,
+                    error="Planner modified repository files",
+                    demote=True,
+                )
+                raise RuntimeError(
+                    f"Planner {label} modified repository state; aborting plan."
+                )
+
+            if res.status == "quota_exceeded":
+                last_err = res.error or "Quota exceeded"
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="quota_exceeded",
+                    duration_seconds=dur,
+                    error=last_err,
+                    demote=True,
+                )
+                self.db.record_model_cooldown(
+                    worker=adapter.name,
+                    model=model.id,
+                    base_seconds=self.config.scheduler.cooldown_base_seconds,
+                    max_seconds=self.config.scheduler.cooldown_max_seconds,
+                    error=last_err,
+                    retry_after_seconds=res.retry_after_seconds,
+                )
+                continue
+
+            if res.status == "error":
+                last_err = res.error or "Planner failed"
+                outcome = "timeout" if res.timed_out else "error"
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome=outcome,
+                    duration_seconds=dur,
+                    error=last_err,
+                    demote=True,
+                )
+                if res.timed_out:
+                    continue
+                raise RuntimeError(f"Planner {label} failed: {last_err}")
+
+            try:
+                subtasks = _parse_subtask_plan(res.output)
+            except ValueError as exc:
+                last_err = str(exc)
+                self.db.record_model_attempt(
+                    worker=adapter.name,
+                    model=model.id,
+                    outcome="error",
+                    duration_seconds=dur,
+                    error=last_err,
+                    demote=True,
+                )
+                continue
+
+            self.db.record_model_attempt(
+                worker=adapter.name,
+                model=model.id,
+                outcome="ok",
+                duration_seconds=dur,
+                demote=False,
+            )
+            return {"model": label, "subtasks": subtasks}
+
+        raise RuntimeError(f"Unable to generate subtask plan: {last_err}")
 
     def _finalize_success(
         self,
@@ -371,6 +810,7 @@ class MeshScheduler:
         base_branch: str,
         branch_name: str,
         worktree_path: Path,
+        record_model_completion: bool = True,
     ) -> dict[str, Any]:
         task_id = str(task["task_id"])
         test_cmd = str(task.get("test_cmd") or "").strip()
@@ -461,6 +901,8 @@ class MeshScheduler:
             finished_at=self._clock(),
             worktree_path="" if final_status == "MERGED" else str(worktree_path),
         )
+        if record_model_completion:
+            self.db.record_model_task_completed(worker=worker, model=model_id)
         summary = (
             f"Completed via {_worker_model_label(worker, model_id)}. "
             f"changes={commit_res.has_changes} test_passed={test_passed}. "
@@ -512,13 +954,61 @@ class MeshScheduler:
         self.db.add_event(task_id, "FAILED", error_message, level="error")
         return {"task_id": task_id, "status": "FAILED", "error": error_message}
 
+    def _run_claimed_task(self, task: dict[str, Any], now: float) -> dict[str, Any]:
+        task_id = str(task["task_id"])
+        try:
+            return self._execute_task(task, now)
+        finally:
+            with self._state_lock:
+                self._reserved_models.pop(task_id, None)
+                self._active_tasks.pop(task_id, None)
+            self.wake()
+
     def run_forever(self, stop_event: threading.Event) -> None:
-        """Continuously drain eligible tasks and sleep until woken or poll interval."""
+        """Continuously dispatch up to max_concurrency ready tasks in parallel."""
         self.start_recovery()
-        while not stop_event.is_set():
-            self._wake_event.clear()
-            result = self.run_once()
-            if result.get("status") not in ("idle", "busy"):
-                # Immediately check for another eligible task when work succeeded/parked.
-                continue
-            self._wake_event.wait(timeout=self.config.scheduler.poll_seconds)
+        max_workers = max(1, int(self.config.scheduler.max_concurrency))
+        active_futures: set[Future[dict[str, Any]]] = set()
+        with ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="slim-mesh-worker"
+        ) as pool:
+            while not stop_event.is_set():
+                self._wake_event.clear()
+                done = {f for f in active_futures if f.done()}
+                active_futures -= done
+
+                wait_needed = False
+                while not stop_event.is_set() and len(active_futures) < max_workers:
+                    now = self._clock()
+                    self.last_cycle_at = now
+                    with self._state_lock:
+                        exclude_ids = set(self._active_tasks)
+                        busy_keys = set(self._reserved_models.values())
+                    # Avoid claiming extra tasks when every non-cooling-down model is already busy.
+                    ordered_free = self._candidate_pairs(
+                        allow_free_models=True, now=now
+                    )
+                    cooldowns = self.db.get_cooldown_map(now=now)
+                    has_unreserved_ready = any(
+                        (a.name, m.id) not in cooldowns
+                        and (a.name, m.id) not in busy_keys
+                        for a, m in ordered_free
+                    )
+                    if not has_unreserved_ready and active_futures:
+                        wait_needed = True
+                        break
+                    task = self.db.claim_next_task(
+                        now=now, exclude_task_ids=exclude_ids
+                    )
+                    if task is None:
+                        wait_needed = True
+                        break
+                    tid = str(task["task_id"])
+                    with self._state_lock:
+                        self._active_tasks[tid] = "starting"
+                    fut = pool.submit(self._run_claimed_task, task, now)
+                    fut.add_done_callback(lambda _f: self.wake())
+                    active_futures.add(fut)
+
+                if wait_needed or len(active_futures) >= max_workers:
+                    self._wake_event.wait(timeout=self.config.scheduler.poll_seconds)

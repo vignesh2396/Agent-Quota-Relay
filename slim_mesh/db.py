@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import time
@@ -53,6 +54,9 @@ _TASK_UPDATABLE_COLUMNS = frozenset(
         "test_passed",
         "test_output",
         "handoff_context",
+        "parent_task_id",
+        "task_kind",
+        "depends_on_json",
         "last_error",
         "updated_at",
         "started_at",
@@ -150,6 +154,9 @@ class MeshDB:
                     test_passed INTEGER,
                     test_output TEXT NOT NULL DEFAULT '',
                     handoff_context TEXT NOT NULL DEFAULT '',
+                    parent_task_id TEXT NOT NULL DEFAULT '',
+                    task_kind TEXT NOT NULL DEFAULT 'single',
+                    depends_on_json TEXT NOT NULL DEFAULT '[]',
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -166,6 +173,25 @@ class MeshDB:
                     cooldown_until REAL NOT NULL,
                     consecutive_429s INTEGER NOT NULL DEFAULT 1,
                     last_error TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (worker, model)
+                );
+
+                CREATE TABLE IF NOT EXISTS model_stats (
+                    worker TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    queue_order INTEGER NOT NULL DEFAULT 0,
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    tasks_completed INTEGER NOT NULL DEFAULT 0,
+                    successes INTEGER NOT NULL DEFAULT 0,
+                    quota_failures INTEGER NOT NULL DEFAULT 0,
+                    timeouts INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    total_duration_seconds REAL NOT NULL DEFAULT 0.0,
+                    last_status TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_used_at REAL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (worker, model)
                 );
@@ -198,10 +224,14 @@ class MeshDB:
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
             }
-            if "handoff_context" not in cols:
-                conn.execute(
-                    "ALTER TABLE tasks ADD COLUMN handoff_context TEXT NOT NULL DEFAULT ''"
-                )
+            for col_name, col_def in (
+                ("handoff_context", "TEXT NOT NULL DEFAULT ''"),
+                ("parent_task_id", "TEXT NOT NULL DEFAULT ''"),
+                ("task_kind", "TEXT NOT NULL DEFAULT 'single'"),
+                ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
 
     @staticmethod
     def _bump_version(conn: sqlite3.Connection) -> None:
@@ -220,6 +250,13 @@ class MeshDB:
         data["has_changes"] = bool(data["has_changes"])
         if data["test_passed"] is not None:
             data["test_passed"] = bool(data["test_passed"])
+        try:
+            parsed = json.loads(str(data.get("depends_on_json") or "[]"))
+            data["depends_on"] = (
+                [str(item) for item in parsed] if isinstance(parsed, list) else []
+            )
+        except json.JSONDecodeError:
+            data["depends_on"] = []
         return data
 
     def get_state_version(self) -> int:
@@ -308,6 +345,203 @@ class MeshDB:
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
         return self._row_to_task(row)
+
+    def get_tasks_by_ids(self, task_ids: list[str]) -> list[dict[str, Any]]:
+        clean = [tid.strip() for tid in task_ids if tid and tid.strip()]
+        if not clean:
+            return []
+        placeholders = ",".join("?" for _ in clean)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({placeholders})", clean
+            ).fetchall()
+        by_id = {str(r["task_id"]): self._row_to_task(r) for r in rows}
+        return [by_id[tid] for tid in clean if by_id.get(tid) is not None]  # type: ignore[misc]
+
+    def add_split_task(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        repo_path: str,
+        subtasks: list[dict[str, str]],
+        base_branch: str = "",
+        test_cmd: str = "",
+        priority: str = "normal",
+        allow_free_models: bool = True,
+        auto_merge: bool = False,
+        max_retries: int = 2,
+    ) -> dict[str, Any]:
+        """Atomically queue parallel subtasks plus a final dependent combine task."""
+        prio = priority.lower().strip()
+        if prio not in VALID_PRIORITIES:
+            raise ValueError(f"Invalid priority {priority!r}; use {VALID_PRIORITIES}")
+        clean_title = title.strip()
+        clean_prompt = prompt.strip()
+        clean_repo = repo_path.strip()
+        if not clean_title or not clean_repo:
+            raise ValueError("title and repo_path are required")
+        cleaned_subs: list[tuple[str, str]] = []
+        for idx, item in enumerate(subtasks):
+            st_title = str(item.get("title") or "").strip()
+            st_prompt = str(item.get("prompt") or "").strip()
+            if not st_title or not st_prompt:
+                raise ValueError(f"subtasks[{idx}] requires title and prompt")
+            cleaned_subs.append((st_title, st_prompt))
+        if len(cleaned_subs) < 2:
+            raise ValueError("At least 2 subtasks are required for a split task")
+
+        now = self._clock()
+        parent_id = f"p_{uuid.uuid4().hex[:8]}"
+        sub_ids: list[str] = []
+        with self._connect() as conn:
+            for st_title, st_prompt in cleaned_subs:
+                sub_id = f"t_{uuid.uuid4().hex[:8]}"
+                sub_ids.append(sub_id)
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        task_id, title, prompt, repo_path, base_branch, test_cmd,
+                        priority, status, allow_free_models, auto_merge,
+                        max_retries, parent_task_id, task_kind, depends_on_json,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, '', ?, 'QUEUED', ?, 0, ?, ?, 'subtask', '[]', ?, ?)
+                    """,
+                    (
+                        sub_id,
+                        st_title,
+                        st_prompt,
+                        clean_repo,
+                        base_branch.strip(),
+                        prio,
+                        int(bool(allow_free_models)),
+                        max(0, int(max_retries)),
+                        parent_id,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_events (task_id, stage, level, message, created_at)
+                    VALUES (?, 'QUEUED', 'info', ?, ?)
+                    """,
+                    (
+                        sub_id,
+                        redact_text(
+                            f"Queued parallel subtask under {parent_id} (repo={clean_repo})"
+                        ),
+                        now,
+                    ),
+                )
+
+            combine_id = f"t_{uuid.uuid4().hex[:8]}"
+            combine_prompt = clean_prompt or (
+                f"Combine outputs from subtasks {', '.join(sub_ids)} for: {clean_title}"
+            )
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, title, prompt, repo_path, base_branch, test_cmd,
+                    priority, status, allow_free_models, auto_merge,
+                    max_retries, parent_task_id, task_kind, depends_on_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, 'combine', ?, ?, ?)
+                """,
+                (
+                    combine_id,
+                    f"Combine: {clean_title}",
+                    combine_prompt,
+                    clean_repo,
+                    base_branch.strip(),
+                    test_cmd.strip(),
+                    prio,
+                    int(bool(allow_free_models)),
+                    int(bool(auto_merge)),
+                    max(0, int(max_retries)),
+                    parent_id,
+                    json.dumps(sub_ids),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO task_events (task_id, stage, level, message, created_at)
+                VALUES (?, 'QUEUED', 'info', ?, ?)
+                """,
+                (
+                    combine_id,
+                    f"Combine task waiting on {len(sub_ids)} subtask(s): {', '.join(sub_ids)}",
+                    now,
+                ),
+            )
+            self._bump_version(conn)
+            all_ids = [*sub_ids, combine_id]
+            ph = ",".join("?" for _ in all_ids)
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE task_id IN ({ph})", all_ids
+            ).fetchall()
+
+        by_id = {str(r["task_id"]): self._row_to_task(r) for r in rows}
+        return {
+            "parent_task_id": parent_id,
+            "subtasks": [by_id[sid] for sid in sub_ids],
+            "combine_task": by_id[combine_id],
+        }
+
+    def fail_blocked_combine_tasks(self) -> list[str]:
+        """Fail waiting combine tasks if any dependency failed or was cancelled."""
+        now = self._clock()
+        failed_ids: list[str] = []
+        with self._connect() as conn:
+            candidates = conn.execute(
+                """
+                SELECT task_id, depends_on_json FROM tasks
+                WHERE status IN ('QUEUED', 'WAITING_QUOTA')
+                  AND depends_on_json != '[]'
+                """
+            ).fetchall()
+            for row in candidates:
+                tid = str(row["task_id"])
+                try:
+                    deps = [str(d) for d in json.loads(str(row["depends_on_json"]))]
+                except json.JSONDecodeError:
+                    continue
+                if not deps:
+                    continue
+                ph = ",".join("?" for _ in deps)
+                dep_rows = conn.execute(
+                    f"SELECT task_id, status FROM tasks WHERE task_id IN ({ph})", deps
+                ).fetchall()
+                dep_map = {str(r["task_id"]): str(r["status"]) for r in dep_rows}
+                bad = [
+                    f"{d}={dep_map.get(d, 'MISSING')}"
+                    for d in deps
+                    if dep_map.get(d) in ("FAILED", "CANCELLED") or d not in dep_map
+                ]
+                if not bad:
+                    continue
+                msg = f"Blocked by failed/cancelled dependency: {', '.join(bad)}"
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'FAILED', last_error = ?, finished_at = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (msg, now, now, tid),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_events (task_id, stage, level, message, created_at)
+                    VALUES (?, 'FAILED', 'error', ?, ?)
+                    """,
+                    (tid, msg, now),
+                )
+                failed_ids.append(tid)
+            if failed_ids:
+                self._bump_version(conn)
+        return failed_ids
 
     def list_tasks(
         self, status: str | None = None, limit: int = 200
@@ -420,12 +654,18 @@ class MeshDB:
             ).fetchone()
         return self._row_to_task(row)
 
-    def claim_next_task(self, now: float | None = None) -> dict[str, Any] | None:
-        """Atomically claim the highest-priority runnable QUEUED/WAITING_QUOTA task."""
+    def claim_next_task(
+        self,
+        now: float | None = None,
+        exclude_task_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the highest-priority ready QUEUED/WAITING_QUOTA task."""
         ts = self._clock() if now is None else float(now)
+        self.fail_blocked_combine_tasks()
+        excluded = exclude_task_ids or set()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT * FROM tasks
                 WHERE (
@@ -436,14 +676,39 @@ class MeshDB:
                     AND (next_retry_at IS NULL OR next_retry_at <= ?)
                 )
                 ORDER BY {_PRIORITY_RANK_SQL} DESC, created_at ASC
-                LIMIT 1
                 """,
                 (ts, ts),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            chosen = None
+            for row in rows:
+                tid = str(row["task_id"])
+                if tid in excluded:
+                    continue
+                raw_deps = str(row["depends_on_json"] or "[]")
+                if raw_deps != "[]":
+                    try:
+                        deps = [str(d) for d in json.loads(raw_deps)]
+                    except json.JSONDecodeError:
+                        deps = []
+                    if deps:
+                        ph = ",".join("?" for _ in deps)
+                        dep_rows = conn.execute(
+                            f"SELECT task_id, status FROM tasks WHERE task_id IN ({ph})",
+                            deps,
+                        ).fetchall()
+                        dep_map = {
+                            str(r["task_id"]): str(r["status"]) for r in dep_rows
+                        }
+                        if not all(
+                            dep_map.get(d) in ("REVIEW", "MERGED") for d in deps
+                        ):
+                            continue
+                chosen = row
+                break
+            if chosen is None:
                 return None
-            task_id = str(row["task_id"])
-            started = row["started_at"] if row["started_at"] is not None else ts
+            task_id = str(chosen["task_id"])
+            started = chosen["started_at"] if chosen["started_at"] is not None else ts
             conn.execute(
                 """
                 UPDATE tasks
@@ -582,6 +847,228 @@ class MeshDB:
             (str(r["worker"]), str(r["model"])): float(r["cooldown_until"])
             for r in rows
         }
+
+    @staticmethod
+    def _ensure_model_row(
+        conn: sqlite3.Connection, worker: str, model: str, now: float
+    ) -> None:
+        existing = conn.execute(
+            "SELECT 1 FROM model_stats WHERE worker = ? AND model = ?",
+            (worker, model),
+        ).fetchone()
+        if existing is not None:
+            return
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(queue_order), -1) AS mx FROM model_stats"
+        ).fetchone()
+        next_pos = int(max_row["mx"]) + 1 if max_row else 0
+        conn.execute(
+            """
+            INSERT INTO model_stats (worker, model, queue_order, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (worker, model, next_pos, now),
+        )
+
+    def ensure_models_seeded(self, worker_models: list[tuple[str, str]]) -> None:
+        now = self._clock()
+        with self._connect() as conn:
+            changed = False
+            for worker, model in worker_models:
+                before = conn.execute(
+                    "SELECT 1 FROM model_stats WHERE worker = ? AND model = ?",
+                    (worker, model),
+                ).fetchone()
+                if before is None:
+                    self._ensure_model_row(conn, worker, model, now)
+                    changed = True
+            if changed:
+                self._bump_version(conn)
+
+    def record_model_attempt(
+        self,
+        *,
+        worker: str,
+        model: str,
+        outcome: str,
+        duration_seconds: float = 0.0,
+        error: str = "",
+        demote: bool = False,
+    ) -> None:
+        """Record one dispatch attempt outcome and optionally demote to queue back."""
+        now = self._clock()
+        col = {
+            "ok": "successes",
+            "quota_exceeded": "quota_failures",
+            "timeout": "timeouts",
+        }.get(outcome, "errors")
+        clean_err = redact_text(truncate_tail(error, 500)) if error else ""
+        dur = max(0.0, float(duration_seconds))
+        with self._connect() as conn:
+            self._ensure_model_row(conn, worker, model, now)
+            conn.execute(
+                f"""
+                UPDATE model_stats
+                SET attempts = attempts + 1,
+                    {col} = {col} + 1,
+                    total_duration_seconds = total_duration_seconds + ?,
+                    last_status = ?,
+                    last_error = ?,
+                    last_used_at = ?,
+                    updated_at = ?
+                WHERE worker = ? AND model = ?
+                """,
+                (dur, outcome, clean_err, now, now, worker, model),
+            )
+            if demote:
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(queue_order), -1) AS mx FROM model_stats"
+                ).fetchone()
+                next_pos = int(max_row["mx"]) + 1 if max_row else 0
+                conn.execute(
+                    "UPDATE model_stats SET queue_order = ?, updated_at = ? "
+                    "WHERE worker = ? AND model = ?",
+                    (next_pos, now, worker, model),
+                )
+            self._bump_version(conn)
+
+    def record_model_task_completed(self, *, worker: str, model: str) -> None:
+        now = self._clock()
+        with self._connect() as conn:
+            self._ensure_model_row(conn, worker, model, now)
+            conn.execute(
+                """
+                UPDATE model_stats
+                SET tasks_completed = tasks_completed + 1, updated_at = ?
+                WHERE worker = ? AND model = ?
+                """,
+                (now, worker, model),
+            )
+            self._bump_version(conn)
+
+    def demote_model_to_back(self, *, worker: str, model: str) -> int:
+        now = self._clock()
+        with self._connect() as conn:
+            self._ensure_model_row(conn, worker, model, now)
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(queue_order), -1) AS mx FROM model_stats"
+            ).fetchone()
+            next_pos = int(max_row["mx"]) + 1 if max_row else 0
+            conn.execute(
+                "UPDATE model_stats SET queue_order = ?, updated_at = ? "
+                "WHERE worker = ? AND model = ?",
+                (next_pos, now, worker, model),
+            )
+            self._bump_version(conn)
+            return next_pos
+
+    def set_model_disabled(
+        self, *, worker: str, model: str, disabled: bool
+    ) -> dict[str, Any]:
+        now = self._clock()
+        with self._connect() as conn:
+            self._ensure_model_row(conn, worker, model, now)
+            conn.execute(
+                "UPDATE model_stats SET disabled = ?, updated_at = ? "
+                "WHERE worker = ? AND model = ?",
+                (int(bool(disabled)), now, worker, model),
+            )
+            self._bump_version(conn)
+            row = conn.execute(
+                "SELECT * FROM model_stats WHERE worker = ? AND model = ?",
+                (worker, model),
+            ).fetchone()
+        res = dict(row)
+        res["disabled"] = bool(res["disabled"])
+        return res
+
+    def reset_model_rotation(
+        self,
+        worker_models: list[tuple[str, str]],
+        clear_disabled: bool = False,
+    ) -> None:
+        now = self._clock()
+        with self._connect() as conn:
+            for idx, (worker, model) in enumerate(worker_models):
+                self._ensure_model_row(conn, worker, model, now)
+                if clear_disabled:
+                    conn.execute(
+                        "UPDATE model_stats SET queue_order = ?, disabled = 0, updated_at = ? "
+                        "WHERE worker = ? AND model = ?",
+                        (idx, now, worker, model),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE model_stats SET queue_order = ?, updated_at = ? "
+                        "WHERE worker = ? AND model = ?",
+                        (idx, now, worker, model),
+                    )
+            self._bump_version(conn)
+
+    def list_models_with_stats(
+        self,
+        worker_models: list[tuple[str, str, bool]],
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return configured models ordered by `(disabled, queue_order)` with stats."""
+        ts = self._clock() if now is None else float(now)
+        self.ensure_models_seeded([(w, m) for w, m, _free in worker_models])
+        with self._connect() as conn:
+            stat_rows = conn.execute("SELECT * FROM model_stats").fetchall()
+            cd_rows = conn.execute(
+                "SELECT worker, model, cooldown_until, last_error "
+                "FROM model_cooldowns WHERE cooldown_until > ?",
+                (ts,),
+            ).fetchall()
+        stats_map = {(str(r["worker"]), str(r["model"])): dict(r) for r in stat_rows}
+        cd_map = {(str(r["worker"]), str(r["model"])): dict(r) for r in cd_rows}
+        results: list[dict[str, Any]] = []
+        for idx, (worker, model, is_free) in enumerate(worker_models):
+            st = stats_map.get((worker, model), {})
+            cd = cd_map.get((worker, model))
+            attempts = int(st.get("attempts") or 0)
+            successes = int(st.get("successes") or 0)
+            total_dur = float(st.get("total_duration_seconds") or 0.0)
+            results.append(
+                {
+                    "worker": worker,
+                    "model": model,
+                    "free": bool(is_free),
+                    "config_index": idx,
+                    "queue_order": int(st.get("queue_order") or 0),
+                    "disabled": bool(st.get("disabled")),
+                    "attempts": attempts,
+                    "tasks_completed": int(st.get("tasks_completed") or 0),
+                    "successes": successes,
+                    "quota_failures": int(st.get("quota_failures") or 0),
+                    "timeouts": int(st.get("timeouts") or 0),
+                    "errors": int(st.get("errors") or 0),
+                    "success_rate": (
+                        round((successes / attempts) * 100.0, 1)
+                        if attempts > 0
+                        else None
+                    ),
+                    "avg_duration_seconds": (
+                        round(total_dur / attempts, 1) if attempts > 0 else None
+                    ),
+                    "last_status": str(st.get("last_status") or ""),
+                    "last_error": str(st.get("last_error") or ""),
+                    "last_used_at": st.get("last_used_at"),
+                    "in_cooldown": cd is not None,
+                    "cooldown_until": float(cd["cooldown_until"]) if cd else None,
+                    "remaining_seconds": (
+                        max(0, round(float(cd["cooldown_until"]) - ts)) if cd else 0
+                    ),
+                }
+            )
+        results.sort(
+            key=lambda item: (
+                bool(item["disabled"]),
+                int(item["queue_order"]),
+                int(item["config_index"]),
+            )
+        )
+        return results
 
     def save_lesson(
         self, task_id: str, title: str, summary: str, tags: str = ""

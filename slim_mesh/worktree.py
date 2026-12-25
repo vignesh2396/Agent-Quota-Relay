@@ -6,6 +6,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,20 @@ class CommitResult:
 class MergeResult:
     merged: bool
     message: str
+
+
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_repo_lock(repo_root: Path) -> threading.RLock:
+    key = repo_root.resolve()
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _REPO_LOCKS[key] = lock
+        return lock
 
 
 def _run_git(
@@ -176,52 +191,53 @@ def create_task_worktree(
 ) -> WorktreeInfo:
     """Create (or reuse) an isolated worktree on branch mesh/<task_id>."""
     repo_root = resolve_repo_root(repo_path)
-    resolved_base = resolve_base_branch(repo_root, base_branch)
-    branch_name = f"mesh/{task_id}"
-    ensure_local_exclude(repo_root)
-    wt_root = repo_root / _WORKTREE_DIR_NAME
-    wt_path = wt_root / task_id
-    wt_root.mkdir(parents=True, exist_ok=True)
+    with _get_repo_lock(repo_root):
+        resolved_base = resolve_base_branch(repo_root, base_branch)
+        branch_name = f"mesh/{task_id}"
+        ensure_local_exclude(repo_root)
+        wt_root = repo_root / _WORKTREE_DIR_NAME
+        wt_path = wt_root / task_id
+        wt_root.mkdir(parents=True, exist_ok=True)
 
-    # Reuse existing worktree on retry/resume so partial edits survive.
-    if wt_path.exists() and (wt_path / ".git").exists():
+        # Reuse existing worktree on retry/resume so partial edits survive.
+        if wt_path.exists() and (wt_path / ".git").exists():
+            return WorktreeInfo(
+                repo_root=repo_root,
+                base_branch=resolved_base,
+                branch_name=branch_name,
+                worktree_path=wt_path,
+            )
+
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+            _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
+
+        if _branch_exists(repo_root, branch_name):
+            proc = _run_git(
+                ["worktree", "add", str(wt_path), branch_name],
+                cwd=repo_root,
+                timeout=20,
+            )
+        else:
+            proc = _run_git(
+                ["worktree", "add", "-b", branch_name, str(wt_path), resolved_base],
+                cwd=repo_root,
+                timeout=20,
+            )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+            _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
+            _remove_empty_worktree_root(wt_root)
+            raise RuntimeError(f"Failed to create git worktree for {task_id}: {detail}")
+
         return WorktreeInfo(
             repo_root=repo_root,
             base_branch=resolved_base,
             branch_name=branch_name,
             worktree_path=wt_path,
         )
-
-    if wt_path.exists():
-        shutil.rmtree(wt_path, ignore_errors=True)
-        _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
-
-    if _branch_exists(repo_root, branch_name):
-        proc = _run_git(
-            ["worktree", "add", str(wt_path), branch_name],
-            cwd=repo_root,
-            timeout=20,
-        )
-    else:
-        proc = _run_git(
-            ["worktree", "add", "-b", branch_name, str(wt_path), resolved_base],
-            cwd=repo_root,
-            timeout=20,
-        )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-        _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
-        _remove_empty_worktree_root(wt_root)
-        raise RuntimeError(f"Failed to create git worktree for {task_id}: {detail}")
-
-    return WorktreeInfo(
-        repo_root=repo_root,
-        base_branch=resolved_base,
-        branch_name=branch_name,
-        worktree_path=wt_path,
-    )
 
 
 def run_test_gate(
@@ -393,16 +409,66 @@ def discard_task_worktree(
             _remove_empty_worktree_root(wt.parent)
         return
 
-    if worktree_path:
-        wt = Path(worktree_path)
-        _run_git(["worktree", "remove", "--force", str(wt)], cwd=repo_root, timeout=20)
-        if wt.exists():
-            shutil.rmtree(wt, ignore_errors=True)
+    with _get_repo_lock(repo_root):
+        if worktree_path:
+            wt = Path(worktree_path)
+            _run_git(
+                ["worktree", "remove", "--force", str(wt)], cwd=repo_root, timeout=20
+            )
+            if wt.exists():
+                shutil.rmtree(wt, ignore_errors=True)
 
-    _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
-    if branch_name and _branch_exists(repo_root, branch_name):
-        _run_git(["branch", "-D", branch_name], cwd=repo_root, timeout=15)
-    _remove_empty_worktree_root(repo_root / _WORKTREE_DIR_NAME)
+        _run_git(["worktree", "prune"], cwd=repo_root, timeout=15)
+        if branch_name and _branch_exists(repo_root, branch_name):
+            _run_git(["branch", "-D", branch_name], cwd=repo_root, timeout=15)
+        _remove_empty_worktree_root(repo_root / _WORKTREE_DIR_NAME)
+
+
+def merge_branches_into_worktree(
+    worktree_path: Path | str,
+    branch_names: list[str],
+) -> tuple[bool, list[str], str]:
+    """Merge multiple subtask branches into a combine worktree cleanly.
+
+    Returns `(all_clean, conflict_branches, summary_message)`.
+    Conflicting merges are aborted so a worker model can resolve them later.
+    """
+    wt = Path(worktree_path)
+    identity = _git_commit_identity_args(wt)
+    merged: list[str] = []
+    conflicts: list[str] = []
+    notes: list[str] = []
+
+    for branch in branch_names:
+        name = branch.strip()
+        if not name or not _branch_exists(wt, name):
+            continue
+        ahead = _run_git(["rev-list", "--count", f"HEAD..{name}"], cwd=wt, timeout=10)
+        if ahead.returncode == 0 and ahead.stdout.strip() == "0":
+            continue
+        proc = _run_git(
+            [*identity, "merge", "--no-ff", name, "-m", f"Merge subtask {name}"],
+            cwd=wt,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            merged.append(name)
+        else:
+            _run_git(["merge", "--abort"], cwd=wt, timeout=15)
+            conflicts.append(name)
+            detail = (proc.stderr or proc.stdout).strip().splitlines()
+            short_err = detail[0] if detail else "merge conflict"
+            notes.append(f"{name}: {short_err}")
+
+    if conflicts:
+        parts = []
+        if merged:
+            parts.append(f"merged={merged}")
+        parts.append(f"conflicts={'; '.join(notes)}")
+        return False, conflicts, "; ".join(parts)
+    if merged:
+        return True, [], f"Merged subtask branches: {', '.join(merged)}"
+    return True, [], "No subtask branch commits required merging."
 
 
 def merge_task_branch(
@@ -413,53 +479,54 @@ def merge_task_branch(
 ) -> MergeResult:
     """Merge mesh/<task_id> into base_branch cleanly and remove its worktree."""
     repo_root = resolve_repo_root(repo_path)
-    if not branch_name or not _branch_exists(repo_root, branch_name):
-        return MergeResult(merged=False, message=f"Branch not found: {branch_name}")
+    with _get_repo_lock(repo_root):
+        if not branch_name or not _branch_exists(repo_root, branch_name):
+            return MergeResult(merged=False, message=f"Branch not found: {branch_name}")
 
-    dirty = _run_git(
-        ["status", "--porcelain", "--untracked-files=no"],
-        cwd=repo_root,
-        timeout=10,
-    )
-    if dirty.returncode == 0 and dirty.stdout.strip():
-        return MergeResult(
-            merged=False,
-            message="Main repo has uncommitted tracked changes; commit or stash first.",
+        dirty = _run_git(
+            ["status", "--porcelain", "--untracked-files=no"],
+            cwd=repo_root,
+            timeout=10,
         )
-
-    target_base = base_branch.strip()
-    if target_base and target_base != "HEAD":
-        co = _run_git(["checkout", target_base], cwd=repo_root, timeout=15)
-        if co.returncode != 0:
-            detail = (co.stderr or co.stdout).strip()
+        if dirty.returncode == 0 and dirty.stdout.strip():
             return MergeResult(
-                merged=False, message=f"Failed to checkout {target_base}: {detail}"
+                merged=False,
+                message="Main repo has uncommitted tracked changes; commit or stash first.",
             )
 
-    identity = _git_commit_identity_args(repo_root)
-    merge_proc = _run_git(
-        [
-            *identity,
-            "merge",
-            "--no-ff",
-            branch_name,
-            "-m",
-            f"Merge {branch_name}",
-        ],
-        cwd=repo_root,
-        timeout=30,
-    )
-    if merge_proc.returncode != 0:
-        _run_git(["merge", "--abort"], cwd=repo_root, timeout=15)
-        detail = (merge_proc.stderr or merge_proc.stdout).strip()
-        return MergeResult(
-            merged=False, message=f"Merge failed (aborted cleanly): {detail}"
-        )
+        target_base = base_branch.strip()
+        if target_base and target_base != "HEAD":
+            co = _run_git(["checkout", target_base], cwd=repo_root, timeout=15)
+            if co.returncode != 0:
+                detail = (co.stderr or co.stdout).strip()
+                return MergeResult(
+                    merged=False, message=f"Failed to checkout {target_base}: {detail}"
+                )
 
-    discard_task_worktree(
-        repo_root, branch_name=branch_name, worktree_path=worktree_path
-    )
-    return MergeResult(
-        merged=True,
-        message=f"Merged {branch_name} into {target_base or 'HEAD'} and cleaned worktree.",
-    )
+        identity = _git_commit_identity_args(repo_root)
+        merge_proc = _run_git(
+            [
+                *identity,
+                "merge",
+                "--no-ff",
+                branch_name,
+                "-m",
+                f"Merge {branch_name}",
+            ],
+            cwd=repo_root,
+            timeout=30,
+        )
+        if merge_proc.returncode != 0:
+            _run_git(["merge", "--abort"], cwd=repo_root, timeout=15)
+            detail = (merge_proc.stderr or merge_proc.stdout).strip()
+            return MergeResult(
+                merged=False, message=f"Merge failed (aborted cleanly): {detail}"
+            )
+
+        discard_task_worktree(
+            repo_root, branch_name=branch_name, worktree_path=worktree_path
+        )
+        return MergeResult(
+            merged=True,
+            message=f"Merged {branch_name} into {target_base or 'HEAD'} and cleaned worktree.",
+        )

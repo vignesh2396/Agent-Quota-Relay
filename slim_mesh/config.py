@@ -32,6 +32,7 @@ class ServerConfig:
 class SchedulerConfig:
     poll_seconds: float = 10.0
     max_retries: int = 2
+    max_concurrency: int = 3
     task_timeout_seconds: int = 600
     idle_timeout_seconds: int = 120
     timeout_cooldown_seconds: int = 120
@@ -172,6 +173,11 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
         ),
         max_retries=_parse_int(
             sch_raw.get("max_retries", 2), "scheduler.max_retries", minimum=0
+        ),
+        max_concurrency=_parse_int(
+            sch_raw.get("max_concurrency", 3),
+            "scheduler.max_concurrency",
+            minimum=1,
         ),
         task_timeout_seconds=_parse_int(
             sch_raw.get("task_timeout_seconds", 600),

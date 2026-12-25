@@ -43,6 +43,46 @@ class ClearCooldownRequest(BaseModel):
     model: str | None = None
 
 
+class ModelToggleRequest(BaseModel):
+    worker: str = Field(..., min_length=1, max_length=100)
+    model: str = Field(..., min_length=1, max_length=200)
+    disabled: bool
+
+
+class ModelDemoteRequest(BaseModel):
+    worker: str = Field(..., min_length=1, max_length=100)
+    model: str = Field(..., min_length=1, max_length=200)
+
+
+class ResetRotationRequest(BaseModel):
+    clear_disabled: bool = False
+
+
+class SubtaskSpec(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    prompt: str = Field(..., min_length=1, max_length=20000)
+
+
+class CreateSplitTaskRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    prompt: str = Field(default="", max_length=20000)
+    repo_path: str = Field(..., min_length=1, max_length=1000)
+    subtasks: list[SubtaskSpec] = Field(..., min_length=2, max_length=8)
+    base_branch: str = Field(default="", max_length=200)
+    test_cmd: str = Field(default="", max_length=500)
+    priority: str = Field(default="normal")
+    allow_free_models: bool = True
+    auto_merge: bool = False
+    max_retries: int | None = None
+
+
+class PlanSplitRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    prompt: str = Field(..., min_length=1, max_length=20000)
+    repo_path: str = Field(..., min_length=1, max_length=1000)
+    allow_free_models: bool = True
+
+
 def _verify_auth(
     authorization: str | None = Header(default=None),
     token: str | None = Query(default=None),
@@ -61,18 +101,34 @@ def _verify_auth(
         )
 
 
+def _worker_model_specs(
+    scheduler: MeshScheduler, config: MeshConfig
+) -> list[tuple[str, str, bool]]:
+    return [
+        (adapter.name, m.id, m.free)
+        for adapter in scheduler.adapters
+        for m in config.opencode.models
+    ]
+
+
 def _build_snapshot(
     db: MeshDB, scheduler: MeshScheduler, config: MeshConfig
 ) -> dict[str, Any]:
+    specs = _worker_model_specs(scheduler, config)
     return {
         "version": db.get_state_version(),
         "server_time": time.time(),
         "counts": db.task_counts(),
         "active_task_id": scheduler.active_task_id,
+        "active_task_ids": scheduler.active_task_ids,
+        "reserved_models": {
+            tid: f"{w}/{m}" for tid, (w, m) in scheduler.reserved_models.items()
+        },
         "last_cycle_at": scheduler.last_cycle_at,
         "tasks": db.list_tasks(limit=200),
         "cooldowns": db.list_cooldowns(),
         "models": [{"id": m.id, "free": m.free} for m in config.opencode.models],
+        "model_stats": db.list_models_with_stats(specs),
     }
 
 
@@ -131,6 +187,8 @@ def create_app(
             "db_ok": mesh_db.integrity_check(),
             "db_path": str(mesh_db.db_path),
             "active_task_id": mesh_scheduler.active_task_id,
+            "active_task_ids": mesh_scheduler.active_task_ids,
+            "max_concurrency": config.scheduler.max_concurrency,
             "last_cycle_at": mesh_scheduler.last_cycle_at,
             "adapters": adapter_statuses,
         }
@@ -166,6 +224,44 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         mesh_scheduler.wake()
         return task
+
+    @app.post("/api/tasks/split", dependencies=[Depends(_verify_auth)], status_code=201)
+    def create_split_task(payload: CreateSplitTaskRequest) -> dict[str, Any]:
+        try:
+            created = mesh_db.add_split_task(
+                title=payload.title,
+                prompt=payload.prompt,
+                repo_path=payload.repo_path,
+                subtasks=[s.model_dump() for s in payload.subtasks],
+                base_branch=payload.base_branch,
+                test_cmd=payload.test_cmd,
+                priority=payload.priority,
+                allow_free_models=payload.allow_free_models,
+                auto_merge=payload.auto_merge,
+                max_retries=(
+                    config.scheduler.max_retries
+                    if payload.max_retries is None
+                    else payload.max_retries
+                ),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mesh_scheduler.wake()
+        return created
+
+    @app.post("/api/tasks/plan", dependencies=[Depends(_verify_auth)])
+    def plan_split_task(payload: PlanSplitRequest) -> dict[str, Any]:
+        try:
+            return mesh_scheduler.plan_subtasks(
+                title=payload.title,
+                prompt=payload.prompt,
+                repo_path=payload.repo_path,
+                allow_free_models=payload.allow_free_models,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/tasks/{task_id}", dependencies=[Depends(_verify_auth)])
     def get_task_detail(task_id: str) -> dict[str, Any]:
@@ -283,6 +379,53 @@ def create_app(
             "cooldowns": mesh_db.list_cooldowns(),
             "models": [{"id": m.id, "free": m.free} for m in config.opencode.models],
         }
+
+    @app.get("/api/models", dependencies=[Depends(_verify_auth)])
+    def get_models() -> dict[str, Any]:
+        specs = _worker_model_specs(mesh_scheduler, config)
+        return {
+            "models": mesh_db.list_models_with_stats(specs),
+            "reserved_models": {
+                tid: f"{w}/{m}"
+                for tid, (w, m) in mesh_scheduler.reserved_models.items()
+            },
+            "max_concurrency": config.scheduler.max_concurrency,
+        }
+
+    @app.post("/api/models/toggle", dependencies=[Depends(_verify_auth)])
+    def toggle_model(payload: ModelToggleRequest) -> dict[str, Any]:
+        updated = mesh_db.set_model_disabled(
+            worker=payload.worker,
+            model=payload.model,
+            disabled=payload.disabled,
+        )
+        mesh_scheduler.wake()
+        return updated
+
+    @app.post("/api/models/demote", dependencies=[Depends(_verify_auth)])
+    def demote_model(payload: ModelDemoteRequest) -> dict[str, Any]:
+        new_pos = mesh_db.demote_model_to_back(
+            worker=payload.worker,
+            model=payload.model,
+        )
+        mesh_scheduler.wake()
+        return {
+            "worker": payload.worker,
+            "model": payload.model,
+            "queue_order": new_pos,
+        }
+
+    @app.post("/api/models/rotation/reset", dependencies=[Depends(_verify_auth)])
+    def reset_rotation(payload: ResetRotationRequest | None = None) -> dict[str, Any]:
+        req = payload or ResetRotationRequest()
+        pairs = [
+            (adapter.name, m.id)
+            for adapter in mesh_scheduler.adapters
+            for m in config.opencode.models
+        ]
+        mesh_db.reset_model_rotation(pairs, clear_disabled=req.clear_disabled)
+        mesh_scheduler.wake()
+        return {"reset": True, "count": len(pairs)}
 
     @app.post("/api/cooldowns/clear", dependencies=[Depends(_verify_auth)])
     def clear_cooldowns(payload: ClearCooldownRequest | None = None) -> dict[str, Any]:

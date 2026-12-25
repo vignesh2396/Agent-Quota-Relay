@@ -110,6 +110,28 @@
   .d-add { color: #5ce6a0; }
   .d-del { color: #ff8c92; }
   .d-hunk { color: #79b8ff; }
+  table.models { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+  table.models th, table.models td {
+    padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap;
+  }
+  table.models th { color: var(--muted); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; }
+  table.models tr.disabled-row { opacity: 0.52; }
+  .bar-track {
+    display: flex; width: 130px; height: 10px; border-radius: 999px;
+    overflow: hidden; background: var(--bg); border: 1px solid var(--border);
+  }
+  .bar-ok { background: var(--ok); }
+  .bar-429 { background: var(--warn); }
+  .bar-to { background: var(--violet); }
+  .bar-err { background: var(--bad); }
+  .subtask-row {
+    display: grid; grid-template-columns: 1fr 2fr auto; gap: 8px; align-items: start;
+    padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px;
+  }
+  .tag-kind {
+    font-size: 0.66rem; padding: 1px 6px; border-radius: 4px; text-transform: uppercase;
+    border: 1px solid var(--border); color: var(--muted); background: var(--bg);
+  }
   .muted { color: var(--muted); font-size: 0.82rem; }
   .check { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
   .check input { width: auto; }
@@ -138,7 +160,13 @@
   <div class="pipeline" id="pipeline"></div>
 
   <section class="card">
-    <h2>Add Task (Direct to QUEUED)</h2>
+    <h2>
+      <span>Add Task (Direct to QUEUED)</span>
+      <span class="row" style="gap:6px; text-transform:none;">
+        <button type="button" id="mode-single" class="primary" onclick="setTaskMode('single')">Single Task</button>
+        <button type="button" id="mode-split" onclick="setTaskMode('split')">Split Parallel Subtasks</button>
+      </span>
+    </h2>
     <form id="add-form" class="form-grid" onsubmit="submitTask(event)">
       <div>
         <label for="f-title">Title</label>
@@ -149,8 +177,18 @@
         <input id="f-repo" required placeholder="C:\Dev\my-project" />
       </div>
       <div class="full">
-        <label for="f-prompt">Prompt for OpenCode</label>
+        <label for="f-prompt" id="f-prompt-label">Prompt for OpenCode</label>
         <textarea id="f-prompt" required placeholder="Describe the exact change to implement…"></textarea>
+      </div>
+      <div class="full" id="split-panel" style="display:none;">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+          <span class="muted">Subtasks run in parallel on distinct models, then auto-merge into one Combine task.</span>
+          <div class="row" style="gap:6px;">
+            <button type="button" id="btn-ai-split" onclick="autoSplitWithAI()">Auto-Split with AI</button>
+            <button type="button" onclick="addSubtaskRow()">+ Add Subtask</button>
+          </div>
+        </div>
+        <div id="subtask-rows"></div>
       </div>
       <div>
         <label for="f-test">Optional Test Command</label>
@@ -180,9 +218,47 @@
           <label class="check"><input id="f-free" type="checkbox" checked /> Allow free models</label>
           <label class="check"><input id="f-auto" type="checkbox" /> Auto-merge if tests pass</label>
         </div>
-        <button type="submit" class="primary">Queue Task</button>
+        <button type="submit" id="btn-submit-task" class="primary">Queue Task</button>
       </div>
     </form>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>Model Health &amp; Rotation Order</span>
+      <span class="row" style="gap:6px; text-transform:none;">
+        <span class="pill ok">OK</span>
+        <span class="pill warn">429</span>
+        <span class="pill" style="color:var(--violet); border-color:rgba(167,139,250,.4);">Timeout</span>
+        <span class="pill bad">Error</span>
+        <button type="button" onclick="resetRotation(false)">Reset Order</button>
+        <button type="button" onclick="resetRotation(true)">Reset &amp; Enable All</button>
+      </span>
+    </h2>
+    <div style="overflow-x:auto;">
+      <table class="models">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Model</th>
+            <th>Status</th>
+            <th>Outcomes</th>
+            <th>Tasks</th>
+            <th>Tries</th>
+            <th>OK</th>
+            <th>429</th>
+            <th>Timeout</th>
+            <th>Err</th>
+            <th>Rate</th>
+            <th>Avg</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="models-tbody">
+          <tr><td colspan="13" class="muted">Loading model telemetry…</td></tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <div class="layout">
@@ -201,9 +277,11 @@
 <div id="toast" class="toast"></div>
 
 <script>
-let snapshot = { counts: {}, tasks: [], cooldowns: [], models: [] };
+let snapshot = { counts: {}, tasks: [], cooldowns: [], models: [], model_stats: [], reserved_models: {} };
 let selectedId = null;
 let lastRenderedDiff = "";
+let taskMode = "single";
+let subtaskCounter = 0;
 
 const STAGES = ["QUEUED", "RUNNING", "WAITING_QUOTA", "REVIEW", "MERGED", "FAILED"];
 
@@ -250,6 +328,56 @@ function renderCooldowns() {
   ).join("");
 }
 
+function renderModels() {
+  const tb = document.getElementById("models-tbody");
+  const rows = snapshot.model_stats || [];
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td colspan="13" class="muted">No models configured.</td></tr>`;
+    return;
+  }
+  const busySet = new Set(Object.values(snapshot.reserved_models || {}));
+  tb.innerHTML = rows.map((m, idx) => {
+    const label = m.model.startsWith(`${m.worker}/`) ? m.model : `${m.worker}/${m.model}`;
+    const total = m.attempts || 0;
+    const pct = (v) => (total > 0 ? Math.max(0, (v / total) * 100).toFixed(1) : "0");
+    let statusBadge = `<span class="badge b-REVIEW">ready</span>`;
+    if (m.disabled) statusBadge = `<span class="badge b-CANCELLED">disabled</span>`;
+    else if (busySet.has(label)) statusBadge = `<span class="badge b-RUNNING">busy</span>`;
+    else if (m.cooldown_until && m.cooldown_until > Date.now() / 1000) {
+      statusBadge = `<span class="badge b-WAITING_QUOTA">cool ${esc(fmtRemaining(m.cooldown_until))}</span>`;
+    }
+    const bar = total > 0
+      ? `<div class="bar-track" title="OK ${m.successes} | 429 ${m.quota_failures} | Timeout ${m.timeouts} | Error ${m.errors}">
+           <span class="bar-ok" style="width:${pct(m.successes)}%"></span>
+           <span class="bar-429" style="width:${pct(m.quota_failures)}%"></span>
+           <span class="bar-to" style="width:${pct(m.timeouts)}%"></span>
+           <span class="bar-err" style="width:${pct(m.errors)}%"></span>
+         </div>`
+      : `<div class="bar-track" title="No attempts yet"></div>`;
+    const rate = m.success_rate === null || m.success_rate === undefined ? "—" : `${m.success_rate}%`;
+    const avg = m.avg_duration_seconds === null || m.avg_duration_seconds === undefined ? "—" : `${m.avg_duration_seconds}s`;
+    const toggleLbl = m.disabled ? "Enable" : "Disable";
+    return `<tr class="${m.disabled ? "disabled-row" : ""}">
+      <td>${idx + 1}</td>
+      <td title="${esc(m.last_error || '')}"><b>${esc(label)}</b> <span class="tag-kind">${m.free ? "free" : "paid"}</span></td>
+      <td>${statusBadge}</td>
+      <td>${bar}</td>
+      <td>${m.tasks_completed}</td>
+      <td>${m.attempts}</td>
+      <td>${m.successes}</td>
+      <td>${m.quota_failures}</td>
+      <td>${m.timeouts}</td>
+      <td>${m.errors}</td>
+      <td>${rate}</td>
+      <td>${avg}</td>
+      <td class="row" style="gap:4px;">
+        <button type="button" style="padding:2px 7px; font-size:0.72rem;" onclick="demoteModel('${esc(m.worker)}','${esc(m.model)}')">Move Last</button>
+        <button type="button" class="${m.disabled ? "ok" : "bad"}" style="padding:2px 7px; font-size:0.72rem;" onclick="toggleModel('${esc(m.worker)}','${esc(m.model)}',${!m.disabled})">${toggleLbl}</button>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
 function renderTasks() {
   const list = document.getElementById("task-list");
   const tasks = snapshot.tasks || [];
@@ -267,16 +395,21 @@ function renderTasks() {
       : "unassigned";
     const retryTxt = t.status === "WAITING_QUOTA" && t.next_retry_at
       ? ` · resume in ${fmtRemaining(t.next_retry_at)}` : "";
+    const kindBadge = t.task_kind && t.task_kind !== "single"
+      ? ` <span class="tag-kind">${esc(t.task_kind)}</span>` : "";
+    const depTxt = (t.depends_on || []).length
+      ? `<span>waits: ${t.depends_on.length}</span>` : "";
     return `
       <div class="task-item ${activeCls}" onclick="selectTask('${esc(t.task_id)}')">
         <div class="task-top">
-          <div class="task-title">${esc(t.title)}</div>
+          <div class="task-title">${esc(t.title)}${kindBadge}</div>
           <span class="badge b-${esc(t.status)}">${esc(t.status)}${esc(retryTxt)}</span>
         </div>
         <div class="meta">
           <span>${esc(t.task_id)}</span>
           <span>prio: ${esc(t.priority)}</span>
           <span>${modelTxt}</span>
+          ${depTxt}
           <span>${t.allow_free_models ? "free ok" : "paid only"}</span>
         </div>
       </div>`;
@@ -348,8 +481,106 @@ async function taskAction(taskId, action) {
   await selectTask(taskId);
 }
 
+function setTaskMode(mode) {
+  taskMode = mode;
+  document.getElementById("mode-single").className = mode === "single" ? "primary" : "";
+  document.getElementById("mode-split").className = mode === "split" ? "primary" : "";
+  document.getElementById("split-panel").style.display = mode === "split" ? "block" : "none";
+  document.getElementById("f-prompt-label").textContent = mode === "split"
+    ? "Overall Goal / Combine Instructions"
+    : "Prompt for OpenCode";
+  document.getElementById("btn-submit-task").textContent = mode === "split"
+    ? "Queue Split Task"
+    : "Queue Task";
+  if (mode === "split" && !document.querySelectorAll("#subtask-rows .subtask-row").length) {
+    addSubtaskRow();
+    addSubtaskRow();
+  }
+}
+
+function addSubtaskRow(title = "", prompt = "") {
+  subtaskCounter += 1;
+  const wrap = document.getElementById("subtask-rows");
+  const div = document.createElement("div");
+  div.className = "subtask-row";
+  div.dataset.idx = String(subtaskCounter);
+  div.innerHTML = `
+    <input class="st-title" placeholder="Subtask title" value="${esc(title)}" />
+    <textarea class="st-prompt" style="min-height:46px;" placeholder="Independent subtask instructions…">${esc(prompt)}</textarea>
+    <button type="button" class="bad" style="padding:4px 8px;" onclick="this.parentElement.remove()">×</button>
+  `;
+  wrap.appendChild(div);
+}
+
+async function autoSplitWithAI() {
+  const title = document.getElementById("f-title").value.trim();
+  const repo_path = document.getElementById("f-repo").value.trim();
+  const prompt = document.getElementById("f-prompt").value.trim();
+  const allow_free_models = document.getElementById("f-free").checked;
+  if (!title || !repo_path || !prompt) {
+    toast("Fill Title, Target Git Repo Path, and Overall Goal first.");
+    return;
+  }
+  const btn = document.getElementById("btn-ai-split");
+  btn.disabled = true;
+  btn.textContent = "Planning…";
+  try {
+    const res = await fetch("/api/tasks/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, repo_path, prompt, allow_free_models }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      toast(`Plan error: ${data.detail || res.statusText}`);
+      return;
+    }
+    const wrap = document.getElementById("subtask-rows");
+    wrap.innerHTML = "";
+    (data.subtasks || []).forEach(s => addSubtaskRow(s.title, s.prompt));
+    toast(`Proposed ${data.subtasks.length} subtasks via ${data.model} — review & click Queue Split Task.`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Auto-Split with AI";
+  }
+}
+
 async function submitTask(ev) {
   ev.preventDefault();
+  if (taskMode === "split") {
+    const rows = Array.from(document.querySelectorAll("#subtask-rows .subtask-row"));
+    const subtasks = rows.map(r => ({
+      title: r.querySelector(".st-title").value.trim(),
+      prompt: r.querySelector(".st-prompt").value.trim(),
+    })).filter(s => s.title && s.prompt);
+    if (subtasks.length < 2) {
+      toast("Provide at least 2 subtasks (each with title and prompt).");
+      return;
+    }
+    const body = {
+      title: document.getElementById("f-title").value.trim(),
+      repo_path: document.getElementById("f-repo").value.trim(),
+      prompt: document.getElementById("f-prompt").value.trim(),
+      subtasks,
+      test_cmd: document.getElementById("f-test").value.trim(),
+      priority: document.getElementById("f-prio").value,
+      allow_free_models: document.getElementById("f-free").checked,
+      auto_merge: document.getElementById("f-auto").checked,
+    };
+    const res = await fetch("/api/tasks/split", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { toast(`Error: ${data.detail || res.statusText}`); return; }
+    document.getElementById("f-title").value = "";
+    document.getElementById("f-prompt").value = "";
+    document.getElementById("subtask-rows").innerHTML = "";
+    addSubtaskRow();
+    addSubtaskRow();
+    toast(`Queued ${data.subtasks.length} parallel subtasks + Combine task (${data.combine_task.task_id})`);
+    await selectTask(data.combine_task.task_id);
+    return;
+  }
   const body = {
     title: document.getElementById("f-title").value.trim(),
     repo_path: document.getElementById("f-repo").value.trim(),
@@ -369,6 +600,36 @@ async function submitTask(ev) {
   document.getElementById("f-prompt").value = "";
   toast(`Queued ${data.task_id}`);
   await selectTask(data.task_id);
+}
+
+async function toggleModel(worker, model, disabled) {
+  const res = await fetch("/api/models/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ worker, model, disabled }),
+  });
+  if (!res.ok) { toast("Failed to update model status"); return; }
+  toast(`${model} ${disabled ? "disabled" : "enabled"}`);
+}
+
+async function demoteModel(worker, model) {
+  const res = await fetch("/api/models/demote", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ worker, model }),
+  });
+  if (!res.ok) { toast("Failed to move model"); return; }
+  toast(`${model} moved to back of queue`);
+}
+
+async function resetRotation(clearDisabled) {
+  const res = await fetch("/api/models/rotation/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clear_disabled: clearDisabled }),
+  });
+  if (!res.ok) { toast("Failed to reset rotation"); return; }
+  toast(clearDisabled ? "Rotation reset and all models enabled" : "Rotation reset to YAML order");
 }
 
 async function triggerRunner() {
@@ -410,12 +671,13 @@ function connectSSE() {
     snapshot = JSON.parse(ev.data);
     renderPipeline();
     renderCooldowns();
+    renderModels();
     renderTasks();
     if (selectedId) await selectTask(selectedId);
   });
 }
 
-setInterval(() => { renderCooldowns(); renderTasks(); }, 1000);
+setInterval(() => { renderCooldowns(); renderModels(); renderTasks(); }, 1000);
 loadHealth();
 connectSSE();
 </script>

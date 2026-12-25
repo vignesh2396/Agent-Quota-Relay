@@ -133,3 +133,90 @@ def test_cli_add_list_status_doctor(
     assert cli_main(["doctor"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["db_ok"] is True
+
+
+def test_models_rotation_and_split_plan_api(
+    mesh_config: MeshConfig,
+    mesh_db: MeshDB,
+    fake_clock: FakeClock,
+    git_repo: Path,
+) -> None:
+    def _planner(call: FakeCall) -> RunResult:
+        return RunResult(
+            status="ok",
+            output=json.dumps(
+                [
+                    {"title": "Part A", "prompt": "Write a.txt"},
+                    {"title": "Part B", "prompt": "Write b.txt"},
+                ]
+            ),
+            model=call.model,
+            worker="opencode",
+        )
+
+    sched = MeshScheduler(
+        db=mesh_db,
+        config=mesh_config,
+        adapters=[FakeWorkerAdapter(on_run=_planner)],
+        clock=fake_clock,
+    )
+    app = create_app(
+        config=mesh_config, db=mesh_db, scheduler=sched, start_scheduler=False
+    )
+    client = TestClient(app)
+
+    models_res = client.get("/api/models")
+    assert models_res.status_code == 200
+    items = models_res.json()["models"]
+    assert [m["model"] for m in items] == ["opencode/model-a", "opencode/model-b"]
+
+    demote = client.post(
+        "/api/models/demote",
+        json={"worker": "opencode", "model": "opencode/model-a"},
+    )
+    assert demote.status_code == 200
+    assert [m["model"] for m in client.get("/api/models").json()["models"]] == [
+        "opencode/model-b",
+        "opencode/model-a",
+    ]
+
+    tog = client.post(
+        "/api/models/toggle",
+        json={"worker": "opencode", "model": "opencode/model-b", "disabled": True},
+    )
+    assert tog.status_code == 200 and tog.json()["disabled"] is True
+
+    rst = client.post("/api/models/rotation/reset", json={"clear_disabled": True})
+    assert rst.status_code == 200
+    after = client.get("/api/models").json()["models"]
+    assert [m["model"] for m in after] == ["opencode/model-a", "opencode/model-b"]
+    assert all(not m["disabled"] for m in after)
+
+    plan_res = client.post(
+        "/api/tasks/plan",
+        json={
+            "title": "Two parts",
+            "prompt": "Create a.txt and b.txt",
+            "repo_path": str(git_repo),
+        },
+    )
+    assert plan_res.status_code == 200
+    subtasks = plan_res.json()["subtasks"]
+    assert len(subtasks) == 2
+
+    split_res = client.post(
+        "/api/tasks/split",
+        json={
+            "title": "Two parts",
+            "prompt": "Combine a and b",
+            "repo_path": str(git_repo),
+            "subtasks": subtasks,
+        },
+    )
+    assert split_res.status_code == 201
+    body = split_res.json()
+    assert len(body["subtasks"]) == 2
+    assert body["combine_task"]["task_kind"] == "combine"
+    assert set(body["combine_task"]["depends_on"]) == {
+        s["task_id"] for s in body["subtasks"]
+    }

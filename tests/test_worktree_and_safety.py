@@ -188,3 +188,34 @@ def test_discard_worktree_fallback_removes_empty_parent(tmp_path: Path) -> None:
     discard_task_worktree(non_repo, "mesh/t_gone", wt_path)
     assert not wt_path.exists()
     assert not wt_root.exists()
+
+
+def test_merge_branches_into_worktree_clean_and_conflict(git_repo: Path) -> None:
+    from slim_mesh.worktree import merge_branches_into_worktree
+
+    wt1 = create_task_worktree(git_repo, "t_s1", base_branch="main")
+    (wt1.worktree_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    commit_worktree_changes(wt1.worktree_path, "t_s1", "Add a", "main")
+
+    wt2 = create_task_worktree(git_repo, "t_s2", base_branch="main")
+    (wt2.worktree_path / "b.txt").write_text("beta\n", encoding="utf-8")
+    commit_worktree_changes(wt2.worktree_path, "t_s2", "Add b", "main")
+
+    wtc = create_task_worktree(git_repo, "t_comb", base_branch="main")
+    ok, conflicts, _msg = merge_branches_into_worktree(
+        wtc.worktree_path, [wt1.branch_name, wt2.branch_name]
+    )
+    assert ok is True and conflicts == []
+    assert (wtc.worktree_path / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+    assert (wtc.worktree_path / "b.txt").read_text(encoding="utf-8") == "beta\n"
+
+    # Conflicting branch aborts cleanly and reports the branch name.
+    wt3 = create_task_worktree(git_repo, "t_s3", base_branch="main")
+    (wt3.worktree_path / "a.txt").write_text("conflict\n", encoding="utf-8")
+    commit_worktree_changes(wt3.worktree_path, "t_s3", "Conflict a", "main")
+
+    ok2, conflicts2, _msg2 = merge_branches_into_worktree(
+        wtc.worktree_path, [wt3.branch_name]
+    )
+    assert ok2 is False and conflicts2 == [wt3.branch_name]
+    assert (wtc.worktree_path / "a.txt").read_text(encoding="utf-8") == "alpha\n"
