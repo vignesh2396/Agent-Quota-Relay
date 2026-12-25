@@ -447,7 +447,7 @@ async function selectTask(taskId) {
   if (task.status === "QUEUED" || task.status === "WAITING_QUOTA") actions.push(`<button class="bad" onclick="taskAction('${esc(taskId)}','cancel')">Cancel</button>`);
   if (task.status === "REVIEW" || task.status === "FAILED") actions.push(`<button class="bad" onclick="taskAction('${esc(taskId)}','discard')">Discard Worktree</button>`);
 
-  const evHtml = (events || []).map(ev => {
+  const evHtml = (events || []).slice().reverse().map(ev => {
     const ts = new Date(ev.created_at * 1000).toLocaleTimeString();
     const cls = ev.level === "error" ? "ev-error" : ev.level === "warn" ? "ev-warn" : "";
     return `<div class="ev ${cls}">[${esc(ts)}] <b>${esc(ev.stage)}</b> ${esc(ev.message)}</div>`;
@@ -463,7 +463,7 @@ async function selectTask(taskId) {
     ${task.test_passed !== null ? `<div class="muted">Test Gate: <b>${task.test_passed ? "PASSED" : "FAILED"}</b></div>` : ""}
     ${task.handoff_context ? `<div class="muted" style="color:var(--warn);">Handoff context saved for next model resume.</div>` : ""}
     ${task.last_error ? `<div class="muted" style="color:var(--bad); margin-top:4px;">Error: ${esc(task.last_error)}</div>` : ""}
-    <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Timeline Log</div>
+    <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Timeline Log (latest first)</div>
     <div class="events">${evHtml}</div>
     <div style="margin-top:10px; font-size:0.78rem; color:var(--muted);">Git Diff ${task.diff_stat ? `(${esc(task.diff_stat)})` : ""}</div>
     <pre class="diff">${colorDiff(diffText)}</pre>
