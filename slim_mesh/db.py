@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from slim_mesh.safety import redact_text, truncate_tail
 
@@ -83,6 +84,35 @@ def parse_timestamp(value: float | str | None) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.timestamp()
+
+
+class IdempotencyConflictError(ValueError):
+    """Raised when an idempotency_key is reused with a different request payload."""
+
+
+def _compute_request_fingerprint(
+    *,
+    title: str,
+    prompt: str,
+    repo_path: str,
+    base_branch: str = "",
+    test_cmd: str = "",
+    priority: str = "normal",
+    allow_free_models: bool = True,
+    auto_merge: bool = False,
+) -> str:
+    payload = {
+        "title": title.strip(),
+        "prompt": prompt.strip(),
+        "repo_path": repo_path.strip(),
+        "base_branch": base_branch.strip(),
+        "test_cmd": test_cmd.strip(),
+        "priority": priority.lower().strip(),
+        "allow_free_models": bool(allow_free_models),
+        "auto_merge": bool(auto_merge),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _safe_fts_query(raw: str) -> str:
@@ -157,6 +187,12 @@ class MeshDB:
                     parent_task_id TEXT NOT NULL DEFAULT '',
                     task_kind TEXT NOT NULL DEFAULT 'single',
                     depends_on_json TEXT NOT NULL DEFAULT '[]',
+                    idempotency_key TEXT NOT NULL DEFAULT '',
+                    request_fingerprint TEXT NOT NULL DEFAULT '',
+                    run_instance_id TEXT NOT NULL DEFAULT '',
+                    turn_token TEXT NOT NULL DEFAULT '',
+                    cancel_requested_at REAL,
+                    cancel_fence_state TEXT NOT NULL DEFAULT '',
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -229,9 +265,21 @@ class MeshDB:
                 ("parent_task_id", "TEXT NOT NULL DEFAULT ''"),
                 ("task_kind", "TEXT NOT NULL DEFAULT 'single'"),
                 ("depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("idempotency_key", "TEXT NOT NULL DEFAULT ''"),
+                ("request_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+                ("run_instance_id", "TEXT NOT NULL DEFAULT ''"),
+                ("turn_token", "TEXT NOT NULL DEFAULT ''"),
+                ("cancel_requested_at", "REAL"),
+                ("cancel_fence_state", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency_key
+                    ON tasks (idempotency_key) WHERE idempotency_key != ''
+                """
+            )
 
     @staticmethod
     def _bump_version(conn: sqlite3.Connection) -> None:
@@ -284,40 +332,98 @@ class MeshDB:
         auto_merge: bool = False,
         run_after: float | str | None = None,
         max_retries: int = 2,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
+        task, _reused = self.add_task_with_status(
+            title=title,
+            prompt=prompt,
+            repo_path=repo_path,
+            base_branch=base_branch,
+            test_cmd=test_cmd,
+            priority=priority,
+            allow_free_models=allow_free_models,
+            auto_merge=auto_merge,
+            run_after=run_after,
+            max_retries=max_retries,
+            idempotency_key=idempotency_key,
+        )
+        return task
+
+    def add_task_with_status(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        repo_path: str,
+        base_branch: str = "",
+        test_cmd: str = "",
+        priority: str = "normal",
+        allow_free_models: bool = True,
+        auto_merge: bool = False,
+        run_after: float | str | None = None,
+        max_retries: int = 2,
+        idempotency_key: str = "",
+    ) -> tuple[dict[str, Any], bool]:
         prio = priority.lower().strip()
         if prio not in VALID_PRIORITIES:
             raise ValueError(f"Invalid priority {priority!r}; use {VALID_PRIORITIES}")
         clean_title = title.strip()
         clean_prompt = prompt.strip()
         clean_repo = repo_path.strip()
+        clean_base = base_branch.strip()
+        clean_test = test_cmd.strip()
+        clean_key = (idempotency_key or "").strip()
         if not clean_title or not clean_prompt or not clean_repo:
             raise ValueError("title, prompt, and repo_path are required")
         run_after_ts = parse_timestamp(run_after)
+        fingerprint = _compute_request_fingerprint(
+            title=clean_title,
+            prompt=clean_prompt,
+            repo_path=clean_repo,
+            base_branch=clean_base,
+            test_cmd=clean_test,
+            priority=prio,
+            allow_free_models=allow_free_models,
+            auto_merge=auto_merge,
+        )
         now = self._clock()
         task_id = f"t_{uuid.uuid4().hex[:8]}"
 
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if clean_key:
+                existing = conn.execute(
+                    "SELECT * FROM tasks WHERE idempotency_key = ?", (clean_key,)
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["request_fingerprint"]) == fingerprint:
+                        return self._row_to_task(existing), True  # type: ignore[return-value]
+                    raise IdempotencyConflictError(
+                        f"Idempotency key {clean_key!r} already used with a different request payload"
+                    )
             conn.execute(
                 """
                 INSERT INTO tasks (
                     task_id, title, prompt, repo_path, base_branch, test_cmd,
                     priority, status, allow_free_models, auto_merge,
-                    run_after, max_retries, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?)
+                    run_after, max_retries, idempotency_key, request_fingerprint,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
                     clean_title,
                     clean_prompt,
                     clean_repo,
-                    base_branch.strip(),
-                    test_cmd.strip(),
+                    clean_base,
+                    clean_test,
                     prio,
                     int(bool(allow_free_models)),
                     int(bool(auto_merge)),
                     run_after_ts,
                     max(0, int(max_retries)),
+                    clean_key,
+                    fingerprint,
                     now,
                     now,
                 ),
@@ -337,7 +443,142 @@ class MeshDB:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-        return self._row_to_task(row)  # type: ignore[return-value]
+        return self._row_to_task(row), False  # type: ignore[return-value]
+
+    def set_attempt_identity(
+        self, task_id: str, instance_id: str, turn_token: str
+    ) -> dict[str, Any] | None:
+        """Persist per-attempt fencing tokens without clearing an active fence."""
+        now = self._clock()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET run_instance_id = ?,
+                    turn_token = ?,
+                    cancel_fence_state = CASE
+                        WHEN cancel_fence_state = 'fenced' THEN 'fenced'
+                        ELSE ''
+                    END,
+                    cancel_requested_at = CASE
+                        WHEN cancel_fence_state = 'fenced' THEN cancel_requested_at
+                        ELSE NULL
+                    END,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (instance_id.strip(), turn_token.strip(), now, task_id),
+            )
+            self._bump_version(conn)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return self._row_to_task(row)
+
+    def resolve_cancel_fence(
+        self, task_id: str, state: Literal["confirmed", "failed", ""]
+    ) -> dict[str, Any] | None:
+        """Record final cancel fence state after worker teardown completes."""
+        if state not in ("confirmed", "failed", ""):
+            raise ValueError(f"Invalid cancel_fence_state: {state!r}")
+        now = self._clock()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET cancel_fence_state = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (state, now, task_id),
+            )
+            self._bump_version(conn)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+        return self._row_to_task(row)
+
+    def request_cancel(
+        self,
+        task_id: str,
+        *,
+        instance_id: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Cancel a task immediately or fence a live RUNNING attempt.
+
+        Returns a dict with outcome in {'not_found', 'skipped', 'cancelled', 'fenced'}.
+        """
+        want_inst = (instance_id or "").strip()
+        want_turn = (turn_token or "").strip()
+        now = self._clock()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return {"outcome": "not_found"}
+            task = self._row_to_task(row)
+            assert task is not None
+            status = str(task["status"])
+            if status in ("MERGED", "CANCELLED", "FAILED"):
+                return {"outcome": "skipped", "task": task}
+            if want_inst and want_inst != str(task.get("run_instance_id") or ""):
+                return {"outcome": "skipped", "reason": "stale_target", "task": task}
+            if want_turn and want_turn != str(task.get("turn_token") or ""):
+                return {"outcome": "skipped", "reason": "stale_target", "task": task}
+            if status in ("QUEUED", "WAITING_QUOTA", "REVIEW"):
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'CANCELLED',
+                        next_retry_at = NULL,
+                        cancel_requested_at = COALESCE(cancel_requested_at, ?),
+                        cancel_fence_state = '',
+                        finished_at = ?,
+                        updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (now, now, now, task_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO task_events (task_id, stage, level, message, created_at)
+                    VALUES (?, 'CANCELLED', 'warn', 'Cancelled by request.', ?)
+                    """,
+                    (task_id, now),
+                )
+                self._bump_version(conn)
+                updated = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                return {"outcome": "cancelled", "task": self._row_to_task(updated)}
+
+            already_fenced = str(task.get("cancel_fence_state") or "") == "fenced"
+            conn.execute(
+                """
+                UPDATE tasks
+                SET cancel_fence_state = 'fenced',
+                    cancel_requested_at = COALESCE(cancel_requested_at, ?),
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (now, now, task_id),
+            )
+            if not already_fenced:
+                conn.execute(
+                    """
+                    INSERT INTO task_events (task_id, stage, level, message, created_at)
+                    VALUES (?, 'CANCEL_REQUESTED', 'warn',
+                            'Cancellation fenced; awaiting active worker exit.', ?)
+                    """,
+                    (task_id, now),
+                )
+            self._bump_version(conn)
+            updated = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return {"outcome": "fenced", "task": self._row_to_task(updated)}
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:

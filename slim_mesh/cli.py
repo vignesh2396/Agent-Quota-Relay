@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 import uvicorn
 
 from slim_mesh.config import load_config
-from slim_mesh.db import MeshDB
+from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.server import create_app
 from slim_mesh.workers import OpenCodeAdapter
@@ -55,6 +55,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--run-after", default=None)
     p_add.add_argument("--no-free", action="store_true")
     p_add.add_argument("--auto-merge", action="store_true")
+    p_add.add_argument(
+        "--idempotency-key",
+        default="",
+        help="Optional idempotency key to prevent duplicate task creation",
+    )
+
+    p_get = sub.add_parser("get", help="Fetch a single task as JSON")
+    p_get.add_argument("task_id")
 
     p_list = sub.add_parser("list", help="List tasks")
     p_list.add_argument("--status", default=None)
@@ -78,8 +86,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_retry = sub.add_parser("retry", help="Re-queue a task")
     p_retry.add_argument("task_id")
 
-    p_cancel = sub.add_parser("cancel", help="Cancel a queued/waiting task")
+    p_cancel = sub.add_parser("cancel", help="Cancel or fence a task")
     p_cancel.add_argument("task_id")
+    p_cancel.add_argument("--instance-id", default="")
+    p_cancel.add_argument("--turn-token", default="")
 
     p_cd = sub.add_parser("cooldowns", help="Show or clear model cooldowns")
     p_cd.add_argument("--clear", action="store_true")
@@ -106,18 +116,31 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "add":
-        task = db.add_task(
-            title=args.title,
-            prompt=args.prompt,
-            repo_path=args.repo,
-            base_branch=args.base_branch,
-            test_cmd=args.test_cmd,
-            priority=args.priority,
-            allow_free_models=not args.no_free,
-            auto_merge=args.auto_merge,
-            run_after=args.run_after,
-            max_retries=config.scheduler.max_retries,
-        )
+        try:
+            task, reused = db.add_task_with_status(
+                title=args.title,
+                prompt=args.prompt,
+                repo_path=args.repo,
+                base_branch=args.base_branch,
+                test_cmd=args.test_cmd,
+                priority=args.priority,
+                allow_free_models=not args.no_free,
+                auto_merge=args.auto_merge,
+                run_after=args.run_after,
+                max_retries=config.scheduler.max_retries,
+                idempotency_key=args.idempotency_key,
+            )
+        except IdempotencyConflictError as exc:
+            print(f"Conflict: {exc}", file=sys.stderr)
+            return 1
+        _print_json({**task, "reused": reused})
+        return 0
+
+    if args.command == "get":
+        task = db.get_task(args.task_id)
+        if task is None:
+            print(f"Task not found: {args.task_id}", file=sys.stderr)
+            return 1
         _print_json(task)
         return 0
 
@@ -237,18 +260,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "cancel":
-        task = db.get_task(args.task_id)
-        if task is None:
-            print(f"Task not found: {args.task_id}", file=sys.stderr)
-            return 1
-        db.add_event(args.task_id, "CANCELLED", "Cancelled via CLI.", level="warn")
-        db.update_task(
+        res = db.request_cancel(
             args.task_id,
-            status="CANCELLED",
-            next_retry_at=None,
-            finished_at=time.time(),
+            instance_id=args.instance_id,
+            turn_token=args.turn_token,
         )
-        print(f"Cancelled {args.task_id}")
+        if res.get("outcome") == "not_found":
+            _print_json({"outcome": "not_found", "task": None})
+            return 1
+        _print_json(res)
         return 0
 
     if args.command == "cooldowns":

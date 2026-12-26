@@ -14,11 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from slim_mesh.config import MeshConfig
-from slim_mesh.db import MeshDB
+from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.worktree import discard_task_worktree, get_task_diff, merge_task_branch
 
@@ -36,6 +36,12 @@ class CreateTaskRequest(BaseModel):
     auto_merge: bool = False
     run_after: str | float | None = None
     max_retries: int | None = None
+    idempotency_key: str = Field(default="", max_length=200)
+
+
+class CancelTaskRequest(BaseModel):
+    instance_id: str = Field(default="", max_length=120)
+    turn_token: str = Field(default="", max_length=120)
 
 
 class ClearCooldownRequest(BaseModel):
@@ -202,9 +208,9 @@ def create_app(
         }
 
     @app.post("/api/tasks", dependencies=[Depends(_verify_auth)], status_code=201)
-    def create_task(payload: CreateTaskRequest) -> dict[str, Any]:
+    def create_task(payload: CreateTaskRequest) -> JSONResponse:
         try:
-            task = mesh_db.add_task(
+            task, reused = mesh_db.add_task_with_status(
                 title=payload.title,
                 prompt=payload.prompt,
                 repo_path=payload.repo_path,
@@ -219,11 +225,18 @@ def create_app(
                     if payload.max_retries is None
                     else payload.max_retries
                 ),
+                idempotency_key=payload.idempotency_key,
             )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        mesh_scheduler.wake()
-        return task
+        if not reused:
+            mesh_scheduler.wake()
+        return JSONResponse(
+            content={**task, "reused": reused},
+            status_code=200 if reused else 201,
+        )
 
     @app.post("/api/tasks/split", dependencies=[Depends(_verify_auth)], status_code=201)
     def create_split_task(payload: CreateSplitTaskRequest) -> dict[str, Any]:
@@ -361,17 +374,19 @@ def create_app(
         return {"task": updated}
 
     @app.post("/api/tasks/{task_id}/cancel", dependencies=[Depends(_verify_auth)])
-    def cancel_task(task_id: str) -> dict[str, Any]:
-        task = mesh_db.get_task(task_id)
-        if task is None:
-            raise HTTPException(status_code=404, detail="Task not found")
-        if task["status"] == "RUNNING":
-            raise HTTPException(status_code=409, detail="Task is currently running")
-        mesh_db.add_event(task_id, "CANCELLED", "Cancelled by user.", level="warn")
-        updated = mesh_db.update_task(
-            task_id, status="CANCELLED", next_retry_at=None, finished_at=time.time()
+    def cancel_task(
+        task_id: str,
+        payload: CancelTaskRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or CancelTaskRequest()
+        result = mesh_scheduler.cancel_active_task(
+            task_id,
+            instance_id=req.instance_id,
+            turn_token=req.turn_token,
         )
-        return {"task": updated}
+        if result.get("outcome") == "not_found":
+            raise HTTPException(status_code=404, detail="Task not found")
+        return result
 
     @app.get("/api/cooldowns", dependencies=[Depends(_verify_auth)])
     def get_cooldowns() -> dict[str, Any]:

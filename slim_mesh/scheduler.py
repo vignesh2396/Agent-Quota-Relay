@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -14,6 +16,7 @@ from typing import Any
 
 from slim_mesh.config import MeshConfig, ModelSpec
 from slim_mesh.db import MeshDB
+from slim_mesh.safety import RotatingRedactedLogger
 from slim_mesh.workers import OpenCodeAdapter, WorkerAdapter, summarize_opencode_line
 from slim_mesh.worktree import (
     WorktreeInfo,
@@ -35,6 +38,18 @@ def _fmt_utc(ts: float) -> str:
 def _worker_model_label(worker: str, model_id: str) -> str:
     prefix = f"{worker}/"
     return model_id if model_id.startswith(prefix) else f"{prefix}{model_id}"
+
+
+def _adapter_accepts_cancel_event(adapter: WorkerAdapter) -> bool:
+    try:
+        sig = inspect.signature(adapter.run_task)
+    except (TypeError, ValueError):
+        return False
+    if "cancel_event" in sig.parameters:
+        return True
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
 
 
 def _build_worker_prompt(
@@ -143,6 +158,7 @@ class MeshScheduler:
         config: MeshConfig,
         adapters: list[WorkerAdapter] | None = None,
         clock: Callable[[], float] = time.time,
+        logger: RotatingRedactedLogger | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -161,7 +177,87 @@ class MeshScheduler:
         self._state_lock = threading.Lock()
         self._active_tasks: dict[str, str] = {}
         self._reserved_models: dict[str, tuple[str, str]] = {}
+        self._active_cancels: dict[str, threading.Event] = {}
+        self._active_identities: dict[str, tuple[str, str]] = {}
+        self._logger: RotatingRedactedLogger | None = logger
+        if self._logger is None and str(db.db_path) != ":memory:":
+            self._logger = RotatingRedactedLogger(
+                Path(db.db_path).resolve().parent / "logs" / "slim_mesh.log",
+                clock=clock,
+            )
         self.last_cycle_at: float | None = None
+
+    def _log_diag(
+        self, event: str, message: str = "", *, level: str = "info", **fields: Any
+    ) -> None:
+        if self._logger is not None:
+            self._logger.log(event, message, level=level, **fields)
+
+    def _is_cancel_fenced(self, task_id: str) -> bool:
+        row = self.db.get_task(task_id)
+        return bool(row and str(row.get("cancel_fence_state") or "") == "fenced")
+
+    def _finalize_cancelled(
+        self, task_id: str, reason: str = "Cancelled by request."
+    ) -> dict[str, Any]:
+        self.db.resolve_cancel_fence(task_id, "confirmed")
+        self.db.update_task(
+            task_id,
+            status="CANCELLED",
+            next_retry_at=None,
+            finished_at=self._clock(),
+        )
+        self.db.add_event(task_id, "CANCELLED", reason, level="warn")
+        self._log_diag("task.cancelled", reason, level="warn", task_id=task_id)
+        return {"task_id": task_id, "status": "CANCELLED"}
+
+    def cancel_active_task(
+        self,
+        task_id: str,
+        instance_id: str = "",
+        turn_token: str = "",
+    ) -> dict[str, Any]:
+        """Cancel a queued/waiting/review task or fence and signal a live worker."""
+        want_inst = (instance_id or "").strip()
+        want_turn = (turn_token or "").strip()
+        if want_inst or want_turn:
+            with self._state_lock:
+                live = self._active_identities.get(task_id)
+            if live is not None:
+                live_inst, live_turn = live
+                if (want_inst and want_inst != live_inst) or (
+                    want_turn and want_turn != live_turn
+                ):
+                    self._log_diag(
+                        "task.cancel_skipped",
+                        "stale_target",
+                        level="warn",
+                        task_id=task_id,
+                    )
+                    return {
+                        "outcome": "skipped",
+                        "reason": "stale_target",
+                        "task": self.db.get_task(task_id),
+                    }
+        res = self.db.request_cancel(
+            task_id, instance_id=want_inst, turn_token=want_turn
+        )
+        outcome = str(res.get("outcome") or "")
+        if outcome == "fenced":
+            with self._state_lock:
+                cancel_event = self._active_cancels.get(task_id)
+            if cancel_event is not None:
+                cancel_event.set()
+        if outcome != "not_found":
+            self._log_diag(
+                "task.cancel_requested",
+                "",
+                level="warn" if outcome in ("cancelled", "fenced") else "info",
+                task_id=task_id,
+                outcome=outcome,
+                reason=str(res.get("reason") or ""),
+            )
+        return res
 
     @property
     def active_task_id(self) -> str | None:
@@ -503,6 +599,25 @@ class MeshScheduler:
             key = (adapter.name, model.id)
             tried.add(key)
             label = _worker_model_label(adapter.name, model.id)
+            instance_id = f"inst_{uuid.uuid4().hex[:8]}"
+            turn_token = f"turn_{uuid.uuid4().hex[:8]}"
+            cancel_event = threading.Event()
+            updated_row = self.db.set_attempt_identity(task_id, instance_id, turn_token)
+            with self._state_lock:
+                self._active_cancels[task_id] = cancel_event
+                self._active_identities[task_id] = (instance_id, turn_token)
+            if (
+                updated_row
+                and str(updated_row.get("cancel_fence_state") or "") == "fenced"
+            ) or cancel_event.is_set():
+                with self._state_lock:
+                    self._active_cancels.pop(task_id, None)
+                    self._active_identities.pop(task_id, None)
+                self._release_model(task_id)
+                return self._finalize_cancelled(
+                    task_id, "Cancelled before worker dispatch."
+                )
+
             self.db.update_task(
                 task_id,
                 assigned_worker=adapter.name,
@@ -514,22 +629,46 @@ class MeshScheduler:
                 f"Dispatching to {label}"
                 + (" (with handoff)" if handoff_context.strip() else ""),
             )
+            self._log_diag(
+                "task.dispatch",
+                "",
+                task_id=task_id,
+                worker=adapter.name,
+                model=model.id,
+                instance_id=instance_id,
+                turn_token=turn_token,
+            )
             pre_head, pre_status = get_repo_snapshot(wt_info.repo_root)
             prompt_text = _build_worker_prompt(
                 task, wt_info, handoff_context, prompt_override=prompt_override
             )
             t0 = time.monotonic()
             try:
-                result = adapter.run_task(
-                    prompt=prompt_text,
-                    model=model.id,
-                    worktree_path=wt_info.worktree_path,
-                    timeout_seconds=self.config.scheduler.task_timeout_seconds,
-                    on_log=lambda line: self.db.add_event(task_id, "LOG", line),
-                )
+                run_kwargs: dict[str, Any] = {
+                    "prompt": prompt_text,
+                    "model": model.id,
+                    "worktree_path": wt_info.worktree_path,
+                    "timeout_seconds": self.config.scheduler.task_timeout_seconds,
+                    "on_log": lambda line: self.db.add_event(task_id, "LOG", line),
+                }
+                if _adapter_accepts_cancel_event(adapter):
+                    run_kwargs["cancel_event"] = cancel_event
+                result = adapter.run_task(**run_kwargs)
             finally:
                 duration = max(0.0, time.monotonic() - t0)
+                with self._state_lock:
+                    self._active_cancels.pop(task_id, None)
+                    self._active_identities.pop(task_id, None)
                 self._release_model(task_id)
+
+            if (
+                result.cancelled
+                or cancel_event.is_set()
+                or self._is_cancel_fenced(task_id)
+            ):
+                return self._finalize_cancelled(
+                    task_id, result.error or "Cancelled by request."
+                )
 
             post_head, post_status = get_repo_snapshot(wt_info.repo_root)
             if pre_head and (post_head != pre_head or post_status != pre_status):
@@ -598,15 +737,33 @@ class MeshScheduler:
                     error=last_quota_err,
                     retry_after_seconds=result.retry_after_seconds,
                 )
-                handoff_context = self._capture_handoff(
-                    task_id, wt_info, last_quota_err, label
+                pre_first_byte = (
+                    not result.first_byte_seen
+                    and adapter.capabilities.supports_pre_first_byte_failover
                 )
-                self.db.add_event(
-                    task_id,
-                    "FAILOVER",
-                    f"{label} hit quota limit; moved to queue back and cooling down until "
-                    f"{_fmt_utc(until)}. ({last_quota_err})",
+                if pre_first_byte:
+                    event_msg = (
+                        f"Pre-first-byte failover: {label} hit quota limit before "
+                        f"producing output; cooling down until {_fmt_utc(until)}. "
+                        f"({last_quota_err})"
+                    )
+                else:
+                    handoff_context = self._capture_handoff(
+                        task_id, wt_info, last_quota_err, label
+                    )
+                    event_msg = (
+                        f"{label} hit quota limit; moved to queue back and cooling "
+                        f"down until {_fmt_utc(until)}. ({last_quota_err})"
+                    )
+                self.db.add_event(task_id, "FAILOVER", event_msg, level="warn")
+                self._log_diag(
+                    "task.failover",
+                    last_quota_err,
                     level="warn",
+                    task_id=task_id,
+                    worker=adapter.name,
+                    model=model.id,
+                    pre_first_byte=pre_first_byte,
                 )
                 continue
 

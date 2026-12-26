@@ -30,6 +30,13 @@ _RETRY_AFTER_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class WorkerCapabilities:
+    supports_cancel: bool = False
+    supports_pre_first_byte_failover: bool = True
+    supports_resume: bool = False
+
+
+@dataclass(frozen=True)
 class RunResult:
     status: Literal["ok", "quota_exceeded", "error"]
     output: str = ""
@@ -38,6 +45,8 @@ class RunResult:
     timed_out: bool = False
     model: str = ""
     worker: str = ""
+    first_byte_seen: bool = False
+    cancelled: bool = False
 
 
 def is_quota_error(text: str) -> bool:
@@ -102,6 +111,11 @@ class WorkerAdapter(ABC):
 
     name: str
 
+    @property
+    def capabilities(self) -> WorkerCapabilities:
+        """Advertise optional runtime capabilities for this adapter."""
+        return WorkerCapabilities()
+
     @abstractmethod
     def is_available(self) -> tuple[bool, str]:
         """Return (available, detail_message)."""
@@ -150,6 +164,14 @@ class OpenCodeAdapter(WorkerAdapter):
         self.binary = binary
         self.idle_timeout_seconds = idle_timeout_seconds
 
+    @property
+    def capabilities(self) -> WorkerCapabilities:
+        return WorkerCapabilities(
+            supports_cancel=True,
+            supports_pre_first_byte_failover=True,
+            supports_resume=False,
+        )
+
     def resolve_binary(self) -> str | None:
         return shutil.which(self.binary)
 
@@ -184,7 +206,17 @@ class OpenCodeAdapter(WorkerAdapter):
         worktree_path: Path,
         timeout_seconds: int,
         on_log: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return RunResult(
+                status="error",
+                error="Cancelled by request",
+                cancelled=True,
+                first_byte_seen=False,
+                model=model,
+                worker=self.name,
+            )
         exe = self.resolve_binary()
         if not exe:
             return RunResult(
@@ -212,16 +244,18 @@ class OpenCodeAdapter(WorkerAdapter):
         early_quota_reason: list[str] = []
         state_lock = threading.Lock()
         last_output_at = time.monotonic()
+        first_byte_seen = False
         early_quota_event = threading.Event()
 
         def _drain(stream, sink: list[str], parse_json: bool) -> None:
-            nonlocal last_output_at
+            nonlocal last_output_at, first_byte_seen
             for raw_line in iter(stream.readline, ""):
                 line = raw_line.rstrip("\r\n")
                 sink.append(line)
                 if line.strip():
                     with state_lock:
                         last_output_at = time.monotonic()
+                        first_byte_seen = True
                 if parse_json:
                     summary, is_err = summarize_opencode_line(line)
                     if is_err and summary:
@@ -277,11 +311,20 @@ class OpenCodeAdapter(WorkerAdapter):
         timed_out = False
         timeout_msg = ""
         early_quota = False
+        was_cancelled = False
         returncode: int | None = None
 
         while True:
             returncode = proc.poll()
             if returncode is not None:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                _kill_process_tree(proc)
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                was_cancelled = True
                 break
             if early_quota_event.is_set():
                 try:
@@ -304,10 +347,29 @@ class OpenCodeAdapter(WorkerAdapter):
                 timed_out = True
                 timeout_msg = f"OpenCode stalled (no output for {idle_limit}s)"
                 break
-            time.sleep(0.2)
+            if cancel_event is not None:
+                cancel_event.wait(timeout=0.2)
+            else:
+                time.sleep(0.2)
 
         t_out.join(timeout=3)
         t_err.join(timeout=3)
+
+        with state_lock:
+            err_snapshot = list(error_events)
+            early_snapshot = list(early_quota_reason)
+            saw_first_byte = first_byte_seen
+
+        if was_cancelled:
+            return RunResult(
+                status="error",
+                output=truncate_tail("\n".join(stdout_lines), 2000),
+                error="Cancelled by request",
+                cancelled=True,
+                first_byte_seen=saw_first_byte,
+                model=model,
+                worker=self.name,
+            )
 
         if timed_out:
             return RunResult(
@@ -315,15 +377,13 @@ class OpenCodeAdapter(WorkerAdapter):
                 output=truncate_tail("\n".join(stdout_lines), 3000),
                 error=timeout_msg,
                 timed_out=True,
+                first_byte_seen=saw_first_byte,
                 model=model,
                 worker=self.name,
             )
 
         combined_stdout = "\n".join(stdout_lines)
         combined_stderr = "\n".join(stderr_lines)
-        with state_lock:
-            err_snapshot = list(error_events)
-            early_snapshot = list(early_quota_reason)
         combined_err_signals = "\n".join(
             [*err_snapshot, *early_snapshot, combined_stderr]
         )
@@ -338,6 +398,7 @@ class OpenCodeAdapter(WorkerAdapter):
                     1000,
                 ),
                 retry_after_seconds=parse_retry_after(combined_err_signals),
+                first_byte_seen=saw_first_byte,
                 model=model,
                 worker=self.name,
             )
@@ -346,6 +407,7 @@ class OpenCodeAdapter(WorkerAdapter):
             return RunResult(
                 status="ok",
                 output=truncate_tail(combined_stdout, 4000),
+                first_byte_seen=saw_first_byte,
                 model=model,
                 worker=self.name,
             )
@@ -367,6 +429,7 @@ class OpenCodeAdapter(WorkerAdapter):
                     1000,
                 ),
                 retry_after_seconds=parse_retry_after(hint_text),
+                first_byte_seen=saw_first_byte,
                 model=model,
                 worker=self.name,
             )
@@ -380,6 +443,7 @@ class OpenCodeAdapter(WorkerAdapter):
             status="error",
             output=truncate_tail(combined_stdout, 2000),
             error=truncate_tail(detail, 1500),
+            first_byte_seen=saw_first_byte,
             model=model,
             worker=self.name,
         )
