@@ -1,0 +1,62 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller specification for the standalone Windows slim-mesh.exe."""
+
+a = Analysis(
+    ["slim_mesh/__main__.py"],
+    pathex=["."],
+    binaries=[],
+    datas=[
+        ("slim_mesh/static/index.html", "slim_mesh/static"),
+        ("slim_mesh.yaml.example", "."),
+    ],
+    hiddenimports=[
+        "uvicorn.logging",
+        "uvicorn.loops",
+        "uvicorn.loops.auto",
+        "uvicorn.loops.asyncio",
+        "uvicorn.protocols",
+        "uvicorn.protocols.http",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.http.h11_impl",
+        "uvicorn.protocols.websockets",
+        "uvicorn.protocols.websockets.auto",
+        "uvicorn.lifespan",
+        "uvicorn.lifespan.on",
+        "uvicorn.lifespan.off",
+        "anyio",
+        "anyio._backends",
+        "anyio._backends._asyncio",
+        "starlette.responses",
+        "starlette.routing",
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["pytest", "ruff", "PIL", "tkinter", "test", "tests"],
+    noarchive=False,
+    optimize=0,
+)
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="slim-mesh",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon="assets/slim_mesh.ico",
+    version="assets/version_info.txt",
+)

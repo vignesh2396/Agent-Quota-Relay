@@ -115,6 +115,28 @@ Open **`http://127.0.0.1:8765`** in your browser.
 
 ---
 
+## Windows Standalone Executable (`slim-mesh.exe`)
+
+`slim-mesh.exe` packages Agent Quota Relay as a portable Windows `--onefile` console executable with the dashboard UI and default template bundled inside.
+
+- **Double-click (no arguments):** Starts the server and opens the dashboard once `/api/health` is ready (or opens the existing dashboard and exits if already running on the configured port). Press `Ctrl+C` or close the console window to stop. Pass `--no-browser` to skip launching a browser.
+- **Terminal / CLI mode:** Supports all subcommands (`slim-mesh.exe doctor`, `slim-mesh.exe serve`, `slim-mesh.exe add ...`, `slim-mesh.exe list`, etc.).
+- **`PATH` prerequisites:** Python is not required to run `slim-mesh.exe`, but **`git`** and at least one worker CLI (**`opencode`**, plus optional **`agy`**) must be available on `PATH`. Run `slim-mesh.exe doctor` to verify.
+- **Config & data location:** When running as `slim-mesh.exe`, configuration is resolved in order:
+  1. `--config <path>`
+  2. `SLIM_MESH_CONFIG` environment variable
+  3. `slim_mesh.yaml` placed next to `slim-mesh.exe` (portable mode)
+  4. `%LOCALAPPDATA%\AgentQuotaRelay\slim_mesh.yaml` (auto-seeded on first run if no config exists, with `slim_mesh.db` and `logs\slim_mesh.log` stored alongside it)
+
+### Building `slim-mesh.exe` From Source
+Requires **Python 3.12** on Windows:
+```powershell
+pwsh -File scripts/build_exe.ps1
+```
+This creates an isolated `.venv-build` (`requirements.txt`, `pyinstaller==6.22.3`, `pillow`), generates `assets/slim_mesh.ico`, and writes `dist\slim-mesh.exe` and `dist\slim-mesh.exe.sha256` (unsigned by default; optionally set `SLIM_MESH_SIGN_CERT_PATH` or `SLIM_MESH_SIGN_CERT_THUMBPRINT` to sign with `signtool.exe`).
+
+---
+
 ## Use `slim-mesh` Globally From Any Project
 
 After `pip install -e .`, the `slim-mesh` command is available everywhere — just point `SLIM_MESH_CONFIG` at your central `slim_mesh.yaml` so every terminal shares the same queue, cooldown database, and model list.

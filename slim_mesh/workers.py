@@ -416,9 +416,7 @@ def _run_streaming_cli(
     )
     combined_stdout = "\n".join(stdout_lines)
     combined_stderr = "\n".join(stderr_lines)
-    combined_err_signals = "\n".join(
-        [*err_snapshot, *early_snapshot, combined_stderr]
-    )
+    combined_err_signals = "\n".join([*err_snapshot, *early_snapshot, combined_stderr])
     combined_all = f"{combined_err_signals}\n{combined_stdout}"
 
     if was_cancelled:
@@ -541,9 +539,12 @@ class OpenCodeAdapter(WorkerAdapter):
                 [exe, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
-            version = (proc.stdout or proc.stderr).strip().splitlines()[0]
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            version = lines[0] if lines else "unknown"
             if proc.returncode == 0:
                 return True, f"{exe} ({version})"
             return False, f"{exe} returned exit {proc.returncode}: {version}"
@@ -652,9 +653,12 @@ class AntigravityAdapter(WorkerAdapter):
                 [exe, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
-            version = (proc.stdout or proc.stderr).strip().splitlines()[0]
+            lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+            version = lines[0] if lines else "unknown"
             if proc.returncode == 0:
                 return True, f"{exe} ({version})"
             return False, f"{exe} returned exit {proc.returncode}: {version}"

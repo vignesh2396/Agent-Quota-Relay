@@ -59,7 +59,11 @@ def test_summarize_antigravity_v16_stream_json_lines() -> None:
     user_line = json.dumps(
         {
             "event": "step_update",
-            "step_update": {"step_index": 0, "state": "DONE", "step_type": "user_input"},
+            "step_update": {
+                "step_index": 0,
+                "state": "DONE",
+                "step_type": "user_input",
+            },
         }
     )
     assert summarize_antigravity_line(user_line) == ("", False)
@@ -112,7 +116,10 @@ def test_summarize_antigravity_v16_stream_json_lines() -> None:
     top_err = json.dumps({"event": "error", "error": {"message": "rate limit hit"}})
     assert summarize_antigravity_line(top_err) == ("rate limit hit", True)
 
-    assert summarize_antigravity_line("plain text stderr") == ("plain text stderr", False)
+    assert summarize_antigravity_line("plain text stderr") == (
+        "plain text stderr",
+        False,
+    )
 
 
 def test_extract_antigravity_response_prefers_result_then_deltas() -> None:
@@ -238,10 +245,7 @@ def test_antigravity_adapter_runs_streams_quota_and_cancel(
 def test_interleaved_rotation_and_config_override(tmp_path: Path) -> None:
     cfg_path = tmp_path / "slim_mesh.yaml"
     cfg_path.write_text(
-        "db_path: ./test.db\n"
-        "antigravity:\n"
-        "  enabled: true\n"
-        "  binary: agy\n",
+        "db_path: ./test.db\nantigravity:\n  enabled: true\n  binary: agy\n",
         encoding="utf-8",
     )
     cfg = load_config(cfg_path)
@@ -295,9 +299,7 @@ def test_interleaved_rotation_and_config_override(tmp_path: Path) -> None:
 
     # Disabling antigravity excludes its models.
     cfg_path.write_text(
-        "db_path: ./test.db\n"
-        "antigravity:\n"
-        "  enabled: false\n",
+        "db_path: ./test.db\nantigravity:\n  enabled: false\n",
         encoding="utf-8",
     )
     cfg_off = load_config(cfg_path)

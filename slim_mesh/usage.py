@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 
@@ -80,9 +79,7 @@ class UsageSnapshot:
                 )
 
         if self.weekly_pct is not None and weekly_reserve_percent > 0:
-            expired = (
-                self.weekly_reset_at is not None and self.weekly_reset_at <= ts
-            )
+            expired = self.weekly_reset_at is not None and self.weekly_reset_at <= ts
             if not expired and self.weekly_pct <= weekly_reserve_percent:
                 until = (
                     self.weekly_reset_at
@@ -377,11 +374,15 @@ def run_stop_hook(
         )
     recheck_at = _parse_rfc3339(payload.get("recheck_at"))
     if payload["stop"]:
-        until = recheck_at if (recheck_at is not None and recheck_at > ts) else ts + 300.0
+        until = (
+            recheck_at if (recheck_at is not None and recheck_at > ts) else ts + 300.0
+        )
         return UsageSnapshot(
             worker=worker,
             blocked_until=until,
-            stop_reason=str(payload.get("reason") or f"{worker} stop hook requested pause"),
+            stop_reason=str(
+                payload.get("reason") or f"{worker} stop hook requested pause"
+            ),
             fetched_at=ts,
             source="stop_hook",
         )
@@ -453,9 +454,7 @@ class QuotaCache:
             ).start()
         return snap
 
-    def _run_refresh(
-        self, worker: str, fetcher: Callable[[], UsageSnapshot]
-    ) -> None:
+    def _run_refresh(self, worker: str, fetcher: Callable[[], UsageSnapshot]) -> None:
         try:
             snap = fetcher()
         except Exception as exc:
@@ -504,7 +503,9 @@ class QuotaCache:
         self.set_snapshot(snap)
         return snap
 
-    def snapshot_all(self, *, refresh_if_stale: bool = True) -> dict[str, dict[str, Any]]:
+    def snapshot_all(
+        self, *, refresh_if_stale: bool = True
+    ) -> dict[str, dict[str, Any]]:
         with self._lock:
             workers = sorted(set(self._probes) | set(self._snapshots))
         out: dict[str, dict[str, Any]] = {}

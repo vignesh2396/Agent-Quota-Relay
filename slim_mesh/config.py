@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -163,7 +165,7 @@ def _parse_rotation(raw_rotation: Any) -> tuple[str, ...]:
     if raw_rotation is None:
         return ()
     if not isinstance(raw_rotation, list):
-        raise ValueError("rotation must be a list of 'worker/model' strings")
+        raise TypeError("rotation must be a list of 'worker/model' strings")
     entries: list[str] = []
     for idx, item in enumerate(raw_rotation):
         if not isinstance(item, str) or not item.strip():
@@ -177,7 +179,9 @@ def _interleave_models(
 ) -> list[tuple[str, str, bool]]:
     """Interleave OpenCode and Antigravity models cleanly for balanced failover."""
     workers = list(by_worker.keys())
-    if len(workers) <= 1 or not ("opencode" in by_worker and "antigravity" in by_worker):
+    if len(workers) <= 1 or not (
+        "opencode" in by_worker and "antigravity" in by_worker
+    ):
         return [
             (worker, m.id, m.free)
             for worker, models in by_worker.items()
@@ -266,8 +270,35 @@ def worker_model_specs(
     return ordered
 
 
+def is_frozen() -> bool:
+    """Return True when running from a PyInstaller-frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_app_data_dir() -> Path:
+    """Return per-user Windows AppData directory for Agent Quota Relay."""
+    local_app_data = os.getenv("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return Path(local_app_data).expanduser() / "AgentQuotaRelay"
+    return Path.home() / "AppData" / "Local" / "AgentQuotaRelay"
+
+
+def get_bundle_dir() -> Path:
+    """Return bundled PyInstaller _MEIPASS directory, or repo root in source mode."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if is_frozen() and meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent.parent
+
+
+def get_resource_path(relative_path: str | Path) -> Path:
+    """Resolve a bundled read-only asset relative to bundle/repo root."""
+    return (get_bundle_dir() / relative_path).resolve()
+
+
 def load_config(config_path: Path | str | None = None) -> MeshConfig:
     """Load MeshConfig from explicit path, SLIM_MESH_CONFIG, or local defaults."""
+    frozen = is_frozen()
     resolved_file: Path | None = None
     if config_path is not None:
         resolved_file = Path(config_path).expanduser().resolve()
@@ -282,6 +313,21 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
                     f"SLIM_MESH_CONFIG points to missing file: {candidate}"
                 )
             resolved_file = candidate
+        elif frozen:
+            exe_cfg = Path(sys.executable).resolve().parent / "slim_mesh.yaml"
+            if exe_cfg.is_file():
+                resolved_file = exe_cfg
+            else:
+                app_data_dir = get_app_data_dir()
+                app_cfg = app_data_dir / "slim_mesh.yaml"
+                if app_cfg.is_file():
+                    resolved_file = app_cfg
+                else:
+                    bundled_example = get_resource_path("slim_mesh.yaml.example")
+                    if bundled_example.is_file():
+                        app_data_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(bundled_example, app_cfg)
+                        resolved_file = app_cfg
         else:
             for name in ("slim_mesh.yaml", "slim_mesh.yaml.example"):
                 candidate = (Path.cwd() / name).resolve()
@@ -298,7 +344,12 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
             )
         raw = loaded
 
-    base_dir = resolved_file.parent if resolved_file is not None else Path.cwd()
+    if resolved_file is not None:
+        base_dir = resolved_file.parent
+    elif frozen:
+        base_dir = get_app_data_dir()
+    else:
+        base_dir = Path.cwd()
     env_db = os.getenv("SLIM_MESH_DB", "").strip()
     if env_db:
         db_path = Path(env_db).expanduser().resolve()
@@ -384,7 +435,7 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
 
     ag_raw = raw.get("antigravity") or {}
     if not isinstance(ag_raw, dict):
-        raise ValueError("antigravity must be a YAML mapping")
+        raise TypeError("antigravity must be a YAML mapping")
     ag_enabled = bool(ag_raw.get("enabled", True))
     ag_binary = str(ag_raw.get("binary", "agy")).strip() or "agy"
     antigravity = AntigravityConfig(

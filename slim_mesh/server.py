@@ -17,12 +17,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from slim_mesh.config import MeshConfig, worker_model_specs
+from slim_mesh.config import MeshConfig, get_resource_path, worker_model_specs
 from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.worktree import discard_task_worktree, get_task_diff, merge_task_branch
 
 _INDEX_HTML_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+
+
+def _get_index_html_path() -> Path:
+    return get_resource_path("slim_mesh/static/index.html")
 
 
 class CreateTaskRequest(BaseModel):
@@ -131,8 +135,7 @@ def _build_snapshot(
         "cooldowns": db.list_cooldowns(),
         "worker_quota": scheduler.quota_snapshot(),
         "models": [
-            {"worker": w, "id": m_id, "free": is_free}
-            for w, m_id, is_free in specs
+            {"worker": w, "id": m_id, "free": is_free} for w, m_id, is_free in specs
         ],
         "model_stats": db.list_models_with_stats(specs),
     }
@@ -176,9 +179,10 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
-        if not _INDEX_HTML_PATH.exists():
+        index_path = _get_index_html_path()
+        if not index_path.exists():
             return HTMLResponse("<h1>Slim Mesh UI missing</h1>", status_code=500)
-        return HTMLResponse(_INDEX_HTML_PATH.read_text(encoding="utf-8"))
+        return HTMLResponse(index_path.read_text(encoding="utf-8"))
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -395,8 +399,7 @@ def create_app(
             "cooldowns": mesh_db.list_cooldowns(),
             "worker_quota": mesh_scheduler.quota_snapshot(),
             "models": [
-                {"worker": w, "id": m_id, "free": is_free}
-                for w, m_id, is_free in specs
+                {"worker": w, "id": m_id, "free": is_free} for w, m_id, is_free in specs
             ],
         }
 
@@ -439,8 +442,7 @@ def create_app(
     def reset_rotation(payload: ResetRotationRequest | None = None) -> dict[str, Any]:
         req = payload or ResetRotationRequest()
         pairs = [
-            (w, m_id)
-            for w, m_id, _free in _worker_model_specs(mesh_scheduler, config)
+            (w, m_id) for w, m_id, _free in _worker_model_specs(mesh_scheduler, config)
         ]
         mesh_db.reset_model_rotation(pairs, clear_disabled=req.clear_disabled)
         mesh_scheduler.wake()

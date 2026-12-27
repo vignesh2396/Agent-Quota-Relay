@@ -174,7 +174,9 @@ class MeshScheduler:
         self.db = db
         self.config = config
         self._clock = clock
-        self._quota_cache = quota_cache if quota_cache is not None else QuotaCache(clock=clock)
+        self._quota_cache = (
+            quota_cache if quota_cache is not None else QuotaCache(clock=clock)
+        )
         if adapters is not None:
             self.adapters: list[WorkerAdapter] = list(adapters)
         else:
@@ -200,9 +202,7 @@ class MeshScheduler:
                 if quota_cache is None and not config.antigravity.stop_command:
                     self._quota_cache.register(
                         "antigravity",
-                        lambda exe=ag_exe: probe_agy_usage(
-                            exe, now=self._clock()
-                        ),
+                        lambda exe=ag_exe: probe_agy_usage(exe, now=self._clock()),
                         ttl_seconds=float(config.antigravity.usage_poll_seconds),
                     )
             if quota_cache is None:
@@ -619,7 +619,11 @@ class MeshScheduler:
                 for adapter, model in ordered
                 if adapter.name in reserves
             ]
-            earliest = min(untils) if untils else now + self.config.scheduler.cooldown_base_seconds
+            earliest = (
+                min(untils)
+                if untils
+                else now + self.config.scheduler.cooldown_base_seconds
+            )
             reason = (
                 "; ".join(sorted({r[1] for r in reserves.values() if r[1]}))
                 if reserves
@@ -783,6 +787,7 @@ class MeshScheduler:
                 else 0.0
             )
             if interval > 0 or save_pct > 0:
+
                 def _checkpoint_loop(
                     _stop: threading.Event = ckpt_stop,
                     _wt: Path = wt_info.worktree_path,

@@ -5,15 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
+import webbrowser
 from datetime import UTC, datetime
+from pathlib import Path
 
 import uvicorn
 
 from slim_mesh.awake import keep_awake
-from slim_mesh.config import load_config, worker_model_specs
+from slim_mesh.config import MeshConfig, is_frozen, load_config, worker_model_specs
 from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.server import create_app
@@ -32,18 +38,124 @@ def _print_json(data: object) -> None:
     print(json.dumps(data, indent=2))
 
 
+def _connect_host(host: str) -> str:
+    h = (host or "").strip()
+    if h in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return h
+
+
+def _dashboard_url(host: str, port: int) -> str:
+    h = _connect_host(host)
+    if ":" in h and not h.startswith("["):
+        h = f"[{h}]"
+    return f"http://{h}:{port}"
+
+
+def _is_server_healthy(url: str, timeout: float = 10.0) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{url}/api/health", timeout=timeout) as resp:
+            if getattr(resp, "status", None) != 200:
+                return False
+            payload = json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("status") == "ok"
+
+
+def _open_browser(url: str) -> bool:
+    return bool(webbrowser.open(url))
+
+
+def _wait_and_open_browser(
+    url: str, stop_event: threading.Event, timeout: float = 30.0
+) -> bool:
+    deadline = time.monotonic() + timeout
+    while not stop_event.is_set():
+        if _is_server_healthy(url, timeout=10.0):
+            _open_browser(url)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        if stop_event.wait(0.15):
+            return False
+    return False
+
+
+def _find_missing_prerequisites(config: MeshConfig) -> list[str]:
+    warnings: list[str] = []
+    if not shutil.which("git"):
+        warnings.append("git not found on PATH; isolated task worktrees require Git.")
+    oc_exe = OpenCodeAdapter(binary=config.opencode.binary).resolve_binary()
+    ag_exe = (
+        AntigravityAdapter(binary=config.antigravity.binary).resolve_binary()
+        if config.antigravity.enabled
+        else None
+    )
+    if not oc_exe and not ag_exe:
+        warnings.append(
+            "No coding worker CLI (opencode / agy) found on PATH; "
+            "tasks will fail until a worker CLI is installed."
+        )
+    return warnings
+
+
+def _warn_missing_prerequisites(config: MeshConfig) -> list[str]:
+    warnings = _find_missing_prerequisites(config)
+    for msg in warnings:
+        print(f"[slim-mesh] WARNING: {msg}", file=sys.stderr)
+    return warnings
+
+
+def _check_db_readonly(db_path: Path) -> tuple[bool, bool, str]:
+    if not db_path.exists():
+        return (
+            False,
+            False,
+            "database not yet created (initialized on first task or serve)",
+        )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(
+            f"{db_path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+        )
+        row = conn.execute("PRAGMA quick_check;").fetchone()
+        ok = bool(row and row[0] == "ok")
+        detail = "ok" if ok else str(row[0] if row else "check failed")
+        return True, ok, detail
+    except sqlite3.Error as exc:
+        return True, False, str(exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="slim-mesh",
         description="Quota-aware task queue & OpenCode auto-resume orchestrator.",
     )
     parser.add_argument("--config", default=None, help="Path to slim_mesh.yaml")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not open the dashboard in a browser on default launch",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_serve = sub.add_parser("serve", help="Start FastAPI dashboard + scheduler loop")
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--no-scheduler", action="store_true")
+    p_serve.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Do not open browser automatically",
+    )
     p_serve.add_argument(
         "--keep-awake",
         action="store_true",
@@ -116,9 +228,101 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     config = load_config(args.config)
-    db = MeshDB(config.db_path)
+
+    if args.command is None:
+        host = config.server.host
+        port = config.server.port
+        url = _dashboard_url(host, port)
+        if _is_server_healthy(url):
+            print(f"Agent Quota Relay is already running at {url}")
+            if not args.no_browser:
+                _open_browser(url)
+            return 0
+
+        _warn_missing_prerequisites(config)
+        db = MeshDB(config.db_path)
+        app = create_app(config=config, db=db, start_scheduler=True)
+        print(
+            f"Starting Agent Quota Relay at {url} "
+            "(press Ctrl+C or close window to stop)"
+        )
+        stop_wait = threading.Event()
+        browser_thread: threading.Thread | None = None
+        if not args.no_browser:
+            browser_thread = threading.Thread(
+                target=_wait_and_open_browser,
+                args=(url, stop_wait),
+                name="slim-mesh-browser-wait",
+                daemon=True,
+            )
+            browser_thread.start()
+        try:
+            try:
+                with keep_awake(bool(config.scheduler.keep_awake)):
+                    uvicorn.run(app, host=host, port=port)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            stop_wait.set()
+            if browser_thread is not None:
+                browser_thread.join(timeout=1.0)
+        return 0
+
+    if args.command == "doctor":
+        checks: dict[str, object] = {}
+        checks["python"] = sys.version.split()[0]
+        git_exe = shutil.which("git")
+        if git_exe:
+            gp = subprocess.run(
+                [git_exe, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            checks["git"] = {"ok": gp.returncode == 0, "detail": gp.stdout.strip()}
+        else:
+            checks["git"] = {"ok": False, "detail": "git not found in PATH"}
+        adapter = OpenCodeAdapter(binary=config.opencode.binary)
+        oc_ok, oc_detail = adapter.is_available()
+        checks["opencode"] = {"ok": oc_ok, "detail": oc_detail}
+        ag_adapter = AntigravityAdapter(
+            binary=config.antigravity.binary,
+            sandbox=config.antigravity.sandbox,
+        )
+        ag_ok, ag_detail = ag_adapter.is_available()
+        ag_report: dict[str, object] = {
+            "ok": ag_ok,
+            "enabled": config.antigravity.enabled,
+            "sandbox": config.antigravity.sandbox,
+            "reserve_percent": config.antigravity.reserve_percent,
+            "weekly_reserve_percent": config.antigravity.weekly_reserve_percent,
+            "detail": ag_detail,
+        }
+        if args.check_usage and ag_ok and config.antigravity.enabled:
+            exe = ag_adapter.resolve_binary()
+            if exe:
+                ag_report["usage"] = probe_agy_usage(exe).to_dict()
+        checks["antigravity"] = ag_report
+        checks["config"] = str(config.source_path or "built-in defaults")
+        db_exists, db_ok, db_detail = _check_db_readonly(config.db_path)
+        checks["db_ok"] = db_ok
+        checks["db_exists"] = db_exists
+        checks["db_detail"] = db_detail
+        checks["db_path"] = str(config.db_path)
+        checks["frozen"] = is_frozen()
+        checks["warnings"] = _warn_missing_prerequisites(config)
+        checks["models"] = [
+            {"worker": w, "id": m_id, "free": is_free}
+            for w, m_id, is_free in worker_model_specs(config)
+        ]
+        _print_json(checks)
+        return 0
 
     if args.command == "serve":
+        _warn_missing_prerequisites(config)
+        db = MeshDB(config.db_path)
         host = args.host or config.server.host
         port = args.port or config.server.port
         app = create_app(
@@ -126,9 +330,14 @@ def main(argv: list[str] | None = None) -> int:
             db=db,
             start_scheduler=not args.no_scheduler,
         )
-        with keep_awake(bool(args.keep_awake or config.scheduler.keep_awake)):
-            uvicorn.run(app, host=host, port=port)
+        try:
+            with keep_awake(bool(args.keep_awake or config.scheduler.keep_awake)):
+                uvicorn.run(app, host=host, port=port)
+        except KeyboardInterrupt:
+            pass
         return 0
+
+    db = MeshDB(config.db_path)
 
     if args.command == "add":
         try:
@@ -293,48 +502,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Cleared {cleared} cooldown(s).")
             return 0
         _print_json(db.list_cooldowns())
-        return 0
-
-    if args.command == "doctor":
-        checks: dict[str, object] = {}
-        checks["python"] = sys.version.split()[0]
-        git_exe = shutil.which("git")
-        if git_exe:
-            gp = subprocess.run(
-                [git_exe, "--version"], capture_output=True, text=True, timeout=5
-            )
-            checks["git"] = {"ok": gp.returncode == 0, "detail": gp.stdout.strip()}
-        else:
-            checks["git"] = {"ok": False, "detail": "git not found in PATH"}
-        adapter = OpenCodeAdapter(binary=config.opencode.binary)
-        oc_ok, oc_detail = adapter.is_available()
-        checks["opencode"] = {"ok": oc_ok, "detail": oc_detail}
-        ag_adapter = AntigravityAdapter(
-            binary=config.antigravity.binary,
-            sandbox=config.antigravity.sandbox,
-        )
-        ag_ok, ag_detail = ag_adapter.is_available()
-        ag_report: dict[str, object] = {
-            "ok": ag_ok,
-            "enabled": config.antigravity.enabled,
-            "sandbox": config.antigravity.sandbox,
-            "reserve_percent": config.antigravity.reserve_percent,
-            "weekly_reserve_percent": config.antigravity.weekly_reserve_percent,
-            "detail": ag_detail,
-        }
-        if args.check_usage and ag_ok and config.antigravity.enabled:
-            exe = ag_adapter.resolve_binary()
-            if exe:
-                ag_report["usage"] = probe_agy_usage(exe).to_dict()
-        checks["antigravity"] = ag_report
-        checks["config"] = str(config.source_path or "built-in defaults")
-        checks["db_ok"] = db.integrity_check()
-        checks["db_path"] = str(db.db_path)
-        checks["models"] = [
-            {"worker": w, "id": m_id, "free": is_free}
-            for w, m_id, is_free in worker_model_specs(config)
-        ]
-        _print_json(checks)
         return 0
 
     parser.print_help()

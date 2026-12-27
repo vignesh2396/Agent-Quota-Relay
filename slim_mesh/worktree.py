@@ -63,6 +63,8 @@ def _run_git(
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -277,6 +279,8 @@ def run_test_gate(
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
         )
         combined = "\n".join(
@@ -347,14 +351,13 @@ def checkpoint_worktree_changes(
     if status.returncode != 0 or not status.stdout.strip():
         return CommitResult(has_changes=False, diff_stat="", commit_sha="")
 
-    add_proc = _run_git(
-        ["-c", "core.fsmonitor=false", "add", "-A"], cwd=wt, timeout=20
-    )
+    add_proc = _run_git(["-c", "core.fsmonitor=false", "add", "-A"], cwd=wt, timeout=20)
     if add_proc.returncode != 0:
         detail = (add_proc.stderr or add_proc.stdout).strip()
         raise RuntimeError(f"git add checkpoint failed: {detail}")
 
-    short_reason = reason.strip().splitlines()[0][:64]
+    reason_lines = reason.strip().splitlines()
+    short_reason = (reason_lines[0] if reason_lines else "checkpoint")[:64]
     identity = _git_commit_identity_args(wt)
     commit_proc = _run_git(
         [
@@ -375,9 +378,7 @@ def checkpoint_worktree_changes(
 
     head_proc = _run_git(["rev-parse", "--short", "HEAD"], cwd=wt, timeout=10)
     commit_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-    stat_proc = _run_git(
-        ["show", "--stat", "--format=", "HEAD"], cwd=wt, timeout=15
-    )
+    stat_proc = _run_git(["show", "--stat", "--format=", "HEAD"], cwd=wt, timeout=15)
     diff_stat = stat_proc.stdout.strip() if stat_proc.returncode == 0 else ""
     return CommitResult(
         has_changes=True,
@@ -403,7 +404,8 @@ def commit_worktree_changes(
         add_proc = _run_git(["add", "-A"], cwd=wt, timeout=20)
         if add_proc.returncode != 0:
             raise RuntimeError(f"git add failed: {add_proc.stderr.strip()}")
-        short_title = title.strip().splitlines()[0][:72]
+        title_lines = title.strip().splitlines()
+        short_title = (title_lines[0] if title_lines else "task")[:72]
         identity = _git_commit_identity_args(wt)
         commit_proc = _run_git(
             [*identity, "commit", "-m", f"slim-mesh({task_id}): {short_title}"],
@@ -551,7 +553,10 @@ def _format_checkout_error(target_base: str, detail: str) -> str:
     """Format a checkout failure with actionable guidance for linked worktrees."""
     base_msg = f"Failed to checkout {target_base}: {detail}"
     lower = detail.lower()
-    if "already used by worktree" not in lower and "already checked out at" not in lower:
+    if (
+        "already used by worktree" not in lower
+        and "already checked out at" not in lower
+    ):
         return base_msg
     if target_base.startswith("rsi/"):
         proposal_id = target_base.removeprefix("rsi/").strip()

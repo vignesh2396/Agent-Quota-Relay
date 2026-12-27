@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -152,7 +151,8 @@ def test_antigravity_adapter_sandbox_flags(tmp_path: Path) -> None:
 
         p = DummyProc()
         p.stdout = io.StringIO(
-            json.dumps({"event": "result", "status": "SUCCESS", "response": "ok"}) + "\n"
+            json.dumps({"event": "result", "status": "SUCCESS", "response": "ok"})
+            + "\n"
         )
         p.stderr = io.StringIO("")
         return p
@@ -189,7 +189,11 @@ def test_checkpoint_and_notes_handoff_no_verify(git_repo: Path) -> None:
     assert ckpt.commit_sha
 
     log = subprocess.run(
-        ["git", "log", "-1", "--pretty=%s"], cwd=git_repo, check=True, capture_output=True, text=True
+        ["git", "log", "-1", "--pretty=%s"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     assert log == "slim-mesh(wip:t_123): mid-turn save"
     # Excluded .slim_mesh/NOTES.md must not be committed.
@@ -261,11 +265,11 @@ def test_keep_awake_context_manager_toggles_flag() -> None:
         patch("slim_mesh.awake.sys.platform", "win32"),
         patch(
             "slim_mesh.awake._set_execution_state",
-            side_effect=lambda flags: (calls.append(flags) or True),
+            side_effect=lambda flags: calls.append(flags) or True,
         ),
+        keep_awake(True) as active,
     ):
-        with keep_awake(True) as active:
-            assert active is True
+        assert active is True
     assert len(calls) == 2
     assert calls[1] == 0x80000000
 
