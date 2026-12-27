@@ -16,18 +16,14 @@ the ``allow_test_server`` / ``allow_subprocess`` fixtures.
 
 from __future__ import annotations
 
-import atexit
 import builtins
-import importlib
 import io
 import os
 import shlex
-import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
@@ -36,8 +32,6 @@ from urllib.parse import urlparse
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent
-CORE_DIR = REPO_ROOT / "multi-agent-ai-system"
-ARCHITECT_DIR = REPO_ROOT / "architect"
 
 # ---------------------------------------------------------------------------
 # Hardening baseline
@@ -47,60 +41,8 @@ ARCHITECT_DIR = REPO_ROOT / "architect"
 sys.dont_write_bytecode = True
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
-for _path in (REPO_ROOT, CORE_DIR):
-    if str(_path) not in sys.path:
-        sys.path.insert(0, str(_path))
-
-# Session-scoped scratch root used for import-time runtime paths (for example
-# monitor_server's module-level CollabBus).  Per-test fixtures narrow this
-# further to pytest's tmp_path.
-SESSION_ROOT = Path(tempfile.mkdtemp(prefix="mesh-test-session-"))
-SESSION_HOME = SESSION_ROOT / "core"
-SESSION_REPO = SESSION_ROOT / "repo"
-SESSION_HOME.mkdir(parents=True, exist_ok=True)
-SESSION_REPO.mkdir(parents=True, exist_ok=True)
-
-_REPO_WORKSPACE_CONFIG = CORE_DIR / "workspace_config.yaml"
-if _REPO_WORKSPACE_CONFIG.is_file():
-    # Tests must read an explicit path, never resolve a possibly-missing
-    # MULTI_AGENT_HOME/workspace_config.yaml.
-    WORKSPACE_CONFIG_SOURCE = SESSION_HOME / "workspace_config.yaml"
-    shutil.copy2(_REPO_WORKSPACE_CONFIG, WORKSPACE_CONFIG_SOURCE)
-else:  # pragma: no cover - repository is expected to contain this file
-    WORKSPACE_CONFIG_SOURCE = _REPO_WORKSPACE_CONFIG
-
-_ENV_OVERRIDES = {
-    "MULTI_AGENT_HOME": str(SESSION_HOME),
-    "MULTI_AGENT_REPO": str(SESSION_REPO),
-    "COLLAB_BACKEND": "sqlite",
-    "PYTHONDONTWRITEBYTECODE": "1",
-    "ANONYMIZED_TELEMETRY": "False",
-}
-_TRACKED_ENV = tuple(_ENV_OVERRIDES) + (
-    "MESH_DB_PATH",
-    "COLLAB_POSTGRES_DSN",
-    "COLLAB_POSTGRES_URL",
-)
-_ORIGINAL_ENV = {key: os.environ.get(key) for key in _TRACKED_ENV}
-
-for _key, _value in _ENV_OVERRIDES.items():
-    os.environ[_key] = _value
-for _key in ("COLLAB_POSTGRES_DSN", "COLLAB_POSTGRES_URL"):
-    os.environ.pop(_key, None)
-
-
-def _restore_environment() -> None:
-    for key, value in _ORIGINAL_ENV.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
-
-
-@atexit.register
-def _cleanup_session_root() -> None:
-    _restore_environment()
-    shutil.rmtree(SESSION_ROOT, ignore_errors=True)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 # ---------------------------------------------------------------------------
@@ -459,9 +401,6 @@ def _dangerous_reason(tokens: Sequence[str] | None) -> str | None:
         return "git push is not allowed during tests"
 
     daemon_scripts = {
-        "monitor_server.py",
-        "architect_daemon.py",
-        "architect_mcp_server.py",
         "mcp_server.py",
         "daemon.py",
     }
@@ -478,13 +417,6 @@ def _dangerous_reason(tokens: Sequence[str] | None) -> str | None:
     }
     if any(name in daemon_executables for name in basenames):
         return "daemon/server startup is not allowed during tests"
-
-    if (
-        len(basenames) >= 2
-        and basenames[0] in {"ollama", "ollama.exe"}
-        and normalised[1] == "serve"
-    ):
-        return "daemon startup is not allowed during tests"
 
     return None
 
@@ -743,292 +675,3 @@ def block_repository_writes(monkeypatch: pytest.MonkeyPatch) -> Iterable[None]:
 
     yield
     _ACTIVE_REPO_WRITE_GUARD = False
-
-
-# ---------------------------------------------------------------------------
-# Runtime-state redirection
-# ---------------------------------------------------------------------------
-
-
-def _safe_import(module_name: str) -> Any | None:
-    try:
-        return importlib.import_module(module_name)
-    except Exception:
-        return None
-
-
-@pytest.fixture(scope="session", autouse=True)
-def preload_runtime_state_modules() -> Iterable[None]:
-    """Import stateful modules before per-test path redirection.
-
-    Import-time constants such as governance.AUDIT_LOG_PATH are computed once;
-    loading them here lets the per-test fixture patch the module globals that
-    the writers read at call time.
-    """
-    for module_name in (
-        "config_loader",
-        "journal_updater",
-        "self_healer",
-        "memory_store",
-        "rate_limit_governor",
-        "context_doc_manager",
-        "topology_watcher",
-        "async_hybrid_orchestrator",
-        "agent_frameworks_runner",
-        "chroma_memory",
-        "architect.governance",
-        "architect.learning_engine",
-        "architect.storage_manager",
-        "architect.session_context",
-        "architect.workspace_manager",
-        "architect.workspace_context",
-        "architect.project_memory",
-        "architect.control_tower",
-    ):
-        _safe_import(module_name)
-    yield
-
-
-_ARCHITECT_STATE_MODULES = (
-    "architect.control_tower",
-    "architect.copilot_policy",
-    "architect.corpus",
-    "architect.discovery",
-    "architect.failure_analyzer",
-    "architect.governance",
-    "architect.health_monitor",
-    "architect.learning_engine",
-    "architect.project_creator",
-    "architect.project_knowledge",
-    "architect.project_memory",
-    "architect.registry",
-    "architect.router_analytics",
-    "architect.mesh_router_analytics",
-    "architect.session_context",
-    "architect.workspace_context",
-    "architect.workspace_manager",
-)
-
-_CORE_STATE_MODULES = (
-    "agent_frameworks_runner",
-    "async_hybrid_orchestrator",
-    "chroma_memory",
-    "collab_bus",
-    "config_loader",
-    "context_doc_manager",
-    "journal_updater",
-    "mcp_bridge",
-    "memory_store",
-    "monitor_server",
-    "rate_limit_governor",
-    "self_healer",
-    "system_evaluator",
-    "topology_watcher",
-)
-
-
-def _patch_attr(
-    monkeypatch: pytest.MonkeyPatch, module_name: str, attr: str, value: Any
-) -> None:
-    module = sys.modules.get(module_name)
-    if module is not None and hasattr(module, attr):
-        monkeypatch.setattr(module, attr, value)
-
-
-@pytest.fixture(autouse=True)
-def isolate_runtime_state(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    block_external_network: _NetworkPolicy,
-    block_unexpected_subprocess: _SubprocessPolicy,
-    block_repository_writes: None,
-) -> Iterable[Path]:
-    """Redirect runtime state, audit logs, caches and session files to tmp_path."""
-    test_core = tmp_path / "core"
-    test_arch = tmp_path / "architect"
-    test_repo = tmp_path / "repo"
-    for directory in (test_core, test_arch, test_repo):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    # Keep an explicit workspace config in the per-test home as well, so a
-    # module reload cannot resolve a missing MULTI_AGENT_HOME/workspace_config.
-    if WORKSPACE_CONFIG_SOURCE.is_file():
-        shutil.copy2(WORKSPACE_CONFIG_SOURCE, test_core / "workspace_config.yaml")
-
-    # Static read-only registries are inputs, not runtime state: copy them so
-    # modules redirected to test_core resolve the real model/provider data.
-    for _registry_name in (
-        "model_limits_registry.json",
-        "model_costs_registry.json",
-        "providers_registry.json",
-    ):
-        _registry_source = CORE_DIR / _registry_name
-        if _registry_source.is_file():
-            shutil.copy2(_registry_source, test_core / _registry_name)
-
-    for key, value in {
-        "MULTI_AGENT_HOME": str(test_core),
-        "MULTI_AGENT_REPO": str(test_repo),
-        "MESH_DB_PATH": str(test_core / "collab_mesh.db"),
-        "COLLAB_BACKEND": "sqlite",
-        # git_autopush's registry otherwise resolves under ~/.gemini/config.
-        "AUTOPUSH_REGISTRY": str(test_core / "autopush_workspaces.json"),
-    }.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.delenv("COLLAB_POSTGRES_DSN", raising=False)
-    monkeypatch.delenv("COLLAB_POSTGRES_URL", raising=False)
-
-    # config_loader: explicit yaml path, never a missing temp MULTI_AGENT_HOME.
-    config_loader = sys.modules.get("config_loader") or _safe_import("config_loader")
-    if config_loader is not None:
-        monkeypatch.setattr(config_loader, "BASE_DIR", test_core)
-        monkeypatch.setattr(
-            config_loader, "CRED_PATH", test_core / "credentials_registry.json"
-        )
-        monkeypatch.setattr(config_loader, "ENV_PATH", test_core / ".env")
-        monkeypatch.setattr(
-            config_loader,
-            "WORKSPACE_CONFIG_PATH",
-            test_core / "workspace_config.yaml"
-            if (test_core / "workspace_config.yaml").is_file()
-            else WORKSPACE_CONFIG_SOURCE,
-        )
-        monkeypatch.setattr(config_loader, "_workspace_config_cache", None)
-
-    for module_name in _ARCHITECT_STATE_MODULES:
-        _patch_attr(monkeypatch, module_name, "ARCHITECT_DIR", test_arch)
-        _patch_attr(monkeypatch, module_name, "CORE_DIR", test_core)
-        _patch_attr(monkeypatch, module_name, "REPO_ROOT", test_repo)
-
-    for module_name in _CORE_STATE_MODULES:
-        _patch_attr(monkeypatch, module_name, "BASE_DIR", test_core)
-
-    # Per-writer path constants (module globals are read at call time).
-    _patch_attr(
-        monkeypatch,
-        "architect.learning_engine",
-        "__file__",
-        test_arch / "learning_engine.py",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.learning_engine",
-        "ACCUMULATED_LESSONS_PATH",
-        test_arch / "accumulated_lessons.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.routing_policy",
-        "COSTS_REGISTRY_PATH",
-        test_core / "model_costs_registry.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.storage_manager",
-        "DB_PATH",
-        test_core / "craft_tasks.db",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.storage_manager",
-        "CHROMA_PATH",
-        test_core / "chroma_memory",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.governance",
-        "AUDIT_LOG_PATH",
-        test_arch / "governance_audit.jsonl",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.governance",
-        "AUDIT_LOG_PREV",
-        test_arch / "governance_audit.jsonl.prev",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.session_context",
-        "SESSION_CONTEXT_PATH",
-        test_arch / "session_context.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.session_context",
-        "MEMORY_PATH",
-        test_arch / "project_memory.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.project_memory",
-        "MEMORY_PATH",
-        test_arch / "project_memory.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.workspace_manager",
-        "STATE_FILE",
-        test_arch / "workspace_state.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "architect.project_creator",
-        "CREATION_LOG_PATH",
-        test_arch / "project_creation_log.json",
-    )
-    _patch_attr(
-        monkeypatch, "journal_updater", "JOURNAL_PATH", test_repo / "DEV_JOURNAL.md"
-    )
-    _patch_attr(
-        monkeypatch,
-        "memory_store",
-        "_DEFAULT_LESSONS_PATH",
-        test_arch / "accumulated_lessons.json",
-    )
-    _patch_attr(
-        monkeypatch, "monitor_server", "PID_PATH", test_core / "monitor_server.pid"
-    )
-    _patch_attr(
-        monkeypatch,
-        "agent_frameworks_runner",
-        "RUNNER_PID_PATH",
-        test_core / "agent_runner.pid",
-    )
-    _patch_attr(
-        monkeypatch,
-        "async_hybrid_orchestrator",
-        "_CREDENTIALS_REGISTRY_PATH",
-        test_core / "credentials_registry.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "rate_limit_governor",
-        "LIMITS_PATH",
-        test_core / "model_limits_registry.json",
-    )
-    _patch_attr(
-        monkeypatch,
-        "topology_watcher",
-        "LIMITS_PATH",
-        test_core / "model_limits_registry.json",
-    )
-    # collab_bus resolves its default DB path from these import-time constants
-    # on some code paths; the env-based path is covered by MULTI_AGENT_HOME.
-    _patch_attr(monkeypatch, "collab_bus", "DEFAULT_HOME", test_core)
-    _patch_attr(
-        monkeypatch, "collab_bus", "DEFAULT_DB_PATH", test_core / "collab_mesh.db"
-    )
-    _patch_attr(
-        monkeypatch,
-        "git_autopush",
-        "DEFAULT_REGISTRY_PATH",
-        test_core / "autopush_workspaces.json",
-    )
-
-    yield tmp_path
-
-
-@pytest.fixture
-def workspace_config_path() -> Path:
-    """Explicit path to the workspace_config.yaml used by tests."""
-    return WORKSPACE_CONFIG_SOURCE

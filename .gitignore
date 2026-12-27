@@ -25,7 +25,6 @@ build/
 .pytest_cache/
 .ruff_cache/
 
-# Logs, PID files & external hook leftovers
+# Logs & PID files
 *.log
 *.pid
-WORKSPACE_CACHE.md
