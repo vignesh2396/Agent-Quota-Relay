@@ -165,6 +165,78 @@ def _extract_error_message(raw_err: Any, fallback: str) -> str:
     return fallback
 
 
+def _unwrap_windows_opencode_shim(shim_path: Path) -> Path | None:
+    """Resolve an npm `opencode.cmd`/`.bat` shim directly to `opencode.exe`."""
+    shim_dir = shim_path.parent
+    standard = shim_dir / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    if standard.is_file():
+        return standard
+    try:
+        content = shim_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for match in re.finditer(r'"([^"]*opencode\.exe)"', content, flags=re.IGNORECASE):
+        raw_target = match.group(1)
+        expanded = re.sub(
+            r"%~?dp0%?",
+            lambda _m: str(shim_dir) + os.sep,
+            raw_target,
+            flags=re.IGNORECASE,
+        )
+        target = Path(os.path.normpath(expanded))
+        if target.is_file():
+            return target
+    return None
+
+
+def discover_opencode_binary(configured: str = "opencode") -> str | None:
+    """Resolve OpenCode CLI, bypassing Windows `.cmd`/`.bat` shims when possible.
+
+    Unwrapping to `opencode.exe` avoids `cmd.exe`'s 8,191-char command-line limit
+    and metacharacter/newline mangling on long or multi-line prompts.
+    """
+    raw = (configured or "opencode").strip() or "opencode"
+    candidate = Path(raw).expanduser()
+    has_sep = os.sep in raw or (os.altsep is not None and os.altsep in raw)
+    if has_sep or candidate.is_file():
+        if not candidate.is_file():
+            return None
+        if os.name == "nt" and candidate.suffix.lower() in (".cmd", ".bat"):
+            unwrapped = _unwrap_windows_opencode_shim(candidate)
+            if unwrapped is not None:
+                return str(unwrapped)
+        return str(candidate)
+
+    found = shutil.which(raw)
+    if found:
+        found_path = Path(found)
+        if os.name == "nt" and found_path.suffix.lower() in (".cmd", ".bat"):
+            unwrapped = _unwrap_windows_opencode_shim(found_path)
+            if unwrapped is not None:
+                return str(unwrapped)
+        return found
+
+    if os.name == "nt" and raw.lower() in (
+        "opencode",
+        "opencode.exe",
+        "opencode.cmd",
+    ):
+        app_data = os.getenv("APPDATA", "").strip()
+        if app_data:
+            fallback = (
+                Path(app_data)
+                / "npm"
+                / "node_modules"
+                / "@opencode"
+                / "cli"
+                / "bin"
+                / "opencode.exe"
+            )
+            if fallback.is_file():
+                return str(fallback)
+    return None
+
+
 def discover_antigravity_binary(configured: str = "agy") -> str | None:
     """Resolve the Antigravity CLI executable (`agy` / `agy.exe`)."""
     raw = (configured or "agy").strip()
@@ -522,7 +594,7 @@ class OpenCodeAdapter(WorkerAdapter):
         )
 
     def resolve_binary(self) -> str | None:
-        return shutil.which(self.binary)
+        return discover_opencode_binary(self.binary)
 
     def is_available(self) -> tuple[bool, str]:
         exe = self.resolve_binary()

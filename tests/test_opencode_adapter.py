@@ -8,6 +8,7 @@ from pathlib import Path
 
 from slim_mesh.workers import (
     OpenCodeAdapter,
+    discover_opencode_binary,
     is_quota_error,
     parse_retry_after,
     summarize_opencode_line,
@@ -164,3 +165,63 @@ def test_opencode_adapter_mid_run_quota_abort_and_idle_stall(
     assert res_s.timed_out is True
     assert "stalled" in res_s.error
     assert (time.monotonic() - t1) < 6.0
+
+
+def test_discover_opencode_binary_unwraps_npm_cmd_shim(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("slim_mesh.workers.os.name", "nt")
+    npm_dir = tmp_path / "npm"
+    target_exe = npm_dir / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    target_exe.parent.mkdir(parents=True)
+    target_exe.write_bytes(b"")
+    shim = npm_dir / "opencode.cmd"
+    shim.write_text(
+        '@ECHO off\r\n"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe" %*\r\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("slim_mesh.workers.shutil.which", lambda _name: str(shim))
+    assert discover_opencode_binary("opencode") == str(target_exe)
+    assert OpenCodeAdapter(binary=str(shim)).resolve_binary() == str(target_exe)
+
+
+def test_discover_opencode_binary_parses_custom_shim_and_skips_node(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("slim_mesh.workers.os.name", "nt")
+    custom_dir = tmp_path / "custom"
+    custom_exe = tmp_path / "bin" / "opencode.exe"
+    custom_exe.parent.mkdir(parents=True)
+    custom_exe.write_bytes(b"")
+    fake_node = tmp_path / "bin" / "node.exe"
+    fake_node.write_bytes(b"")
+    custom_dir.mkdir()
+
+    shim = custom_dir / "opencode.cmd"
+    shim.write_text(
+        f'@ECHO off\r\n"{custom_exe}" %*\r\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("slim_mesh.workers.shutil.which", lambda _name: str(shim))
+    assert discover_opencode_binary("opencode") == str(custom_exe)
+
+    # Shims referencing only node.exe must not be mis-resolved to node.exe.
+    node_shim = custom_dir / "opencode_node.cmd"
+    node_shim.write_text(f'@ECHO off\r\n"{fake_node}" %*\r\n', encoding="utf-8")
+    monkeypatch.setattr("slim_mesh.workers.shutil.which", lambda _name: str(node_shim))
+    assert discover_opencode_binary("opencode") == str(node_shim)
+
+
+def test_discover_opencode_binary_appdata_fallback(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("slim_mesh.workers.os.name", "nt")
+    monkeypatch.setattr("slim_mesh.workers.shutil.which", lambda _name: None)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    fallback_exe = (
+        tmp_path / "npm" / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    )
+    fallback_exe.parent.mkdir(parents=True)
+    fallback_exe.write_bytes(b"")
+
+    assert discover_opencode_binary("opencode") == str(fallback_exe)
+    assert discover_opencode_binary("nonexistent-opencode") is None
