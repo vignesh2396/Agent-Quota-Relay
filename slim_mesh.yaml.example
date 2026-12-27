@@ -17,6 +17,8 @@ scheduler:
   test_timeout_seconds: 120
   cooldown_base_seconds: 300     # 5m -> 15m -> 45m -> capped at 6h
   cooldown_max_seconds: 21600
+  checkpoint_interval_seconds: 900 # WIP --no-verify git checkpoint interval (0 disables)
+  keep_awake: false               # prevent Windows idle sleep while serving
 
 opencode:
   binary: opencode
@@ -40,4 +42,24 @@ opencode:
     - id: "opencode/muse-ember-1.1-free"
       free: true
     - id: "opencode/subq-savant-1.4-free"
+      free: true
+
+antigravity:
+  enabled: true
+  binary: agy                     # auto-discovers ~/.gemini/bin/agy.exe on Windows
+  sandbox: false                  # opt-in: --mode accept-edits --sandbox --disable-slash-commands
+  reserve_percent: 5              # pause agy when 5h quota <= 5% (0 disables)
+  weekly_reserve_percent: 5       # pause agy when weekly quota <= 5% (0 disables)
+  save_at_percent: 1              # checkpoint WIP before hitting 0%
+  usage_poll_seconds: 180         # background cache TTL (agy usage --json takes ~15-20s)
+  # stop_command: ["python", "my_stop_hook.py"] # optional JSON {"stop": bool, "recheck_at": "..."}
+  # Key subset of `agy models` (interleaved with OpenCode models by default).
+  models:
+    - id: "gemini-helium-high"
+      free: true
+    - id: "gemini-4-hydrogen-high"
+      free: true
+    - id: "gemini-helium-medium"
+      free: true
+    - id: "gemini-4-hydrogen-medium"
       free: true

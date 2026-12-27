@@ -219,3 +219,51 @@ def test_merge_branches_into_worktree_clean_and_conflict(git_repo: Path) -> None
     )
     assert ok2 is False and conflicts2 == [wt3.branch_name]
     assert (wtc.worktree_path / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+
+
+def test_merge_task_branch_linked_worktree_error_hints(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    rsi_branch = "rsi/20261226-192206-e374"
+    rsi_wt = tmp_path / "rsi_prop_wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", rsi_branch, str(rsi_wt), "main"],
+        cwd=str(git_repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    wt_rsi = create_task_worktree(git_repo, "t_rsi_hint", base_branch=rsi_branch)
+    (wt_rsi.worktree_path / "r.txt").write_text("rsi change\n", encoding="utf-8")
+    commit_worktree_changes(
+        wt_rsi.worktree_path, "t_rsi_hint", "RSI change", rsi_branch
+    )
+    res_rsi = merge_task_branch(
+        git_repo, wt_rsi.branch_name, wt_rsi.worktree_path, rsi_branch
+    )
+    assert res_rsi.merged is False
+    assert f"Failed to checkout {rsi_branch}:" in res_rsi.message
+    assert "Sync AQR →" in res_rsi.message
+    assert "rsi propose sync-agent 20261226-192206-e374" in res_rsi.message
+
+    other_branch = "feature/linked"
+    other_wt = tmp_path / "other_wt"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", other_branch, str(other_wt), "main"],
+        cwd=str(git_repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    wt_other = create_task_worktree(git_repo, "t_other_hint", base_branch=other_branch)
+    (wt_other.worktree_path / "o.txt").write_text("other change\n", encoding="utf-8")
+    commit_worktree_changes(
+        wt_other.worktree_path, "t_other_hint", "Other change", other_branch
+    )
+    res_other = merge_task_branch(
+        git_repo, wt_other.branch_name, wt_other.worktree_path, other_branch
+    )
+    assert res_other.merged is False
+    assert f"Failed to checkout {other_branch}:" in res_other.message
+    assert "already checked out in another worktree" in res_other.message
+    assert "Sync AQR" not in res_other.message

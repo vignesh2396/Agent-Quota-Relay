@@ -22,6 +22,14 @@ DEFAULT_MODELS: tuple[dict[str, Any], ...] = (
 )
 
 
+DEFAULT_ANTIGRAVITY_MODELS: tuple[dict[str, Any], ...] = (
+    {"id": "gemini-helium-high", "free": True},
+    {"id": "gemini-4-hydrogen-high", "free": True},
+    {"id": "gemini-helium-medium", "free": True},
+    {"id": "gemini-4-hydrogen-medium", "free": True},
+)
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     host: str = "127.0.0.1"
@@ -39,6 +47,8 @@ class SchedulerConfig:
     test_timeout_seconds: int = 120
     cooldown_base_seconds: int = 300
     cooldown_max_seconds: int = 21600
+    checkpoint_interval_seconds: int = 900
+    keep_awake: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,25 @@ class OpenCodeConfig:
             ModelSpec(id=m["id"], free=bool(m["free"])) for m in DEFAULT_MODELS
         )
     )
+    stop_command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AntigravityConfig:
+    enabled: bool = True
+    binary: str = "agy"
+    sandbox: bool = False
+    reserve_percent: float = 5.0
+    weekly_reserve_percent: float = 5.0
+    save_at_percent: float = 1.0
+    usage_poll_seconds: int = 180
+    stop_command: tuple[str, ...] = ()
+    models: tuple[ModelSpec, ...] = field(
+        default_factory=lambda: tuple(
+            ModelSpec(id=m["id"], free=bool(m["free"]))
+            for m in DEFAULT_ANTIGRAVITY_MODELS
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -63,6 +92,8 @@ class MeshConfig:
     server: ServerConfig = field(default_factory=ServerConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
+    antigravity: AntigravityConfig = field(default_factory=AntigravityConfig)
+    rotation: tuple[str, ...] = ()
     source_path: Path | None = None
 
 
@@ -86,11 +117,32 @@ def _parse_float(value: Any, name: str, minimum: float = 0.05) -> float:
     return parsed
 
 
-def _parse_models(raw_models: Any) -> tuple[ModelSpec, ...]:
+def _parse_percent(value: Any, name: str) -> float:
+    parsed = _parse_float(value, name, minimum=0.0)
+    if parsed > 100.0:
+        raise ValueError(f"{name} must be <= 100.0, got {parsed}")
+    return parsed
+
+
+def _parse_stop_command(raw_cmd: Any, field_name: str) -> tuple[str, ...]:
+    if raw_cmd is None:
+        return ()
+    if not isinstance(raw_cmd, list) or not all(
+        isinstance(item, str) and item.strip() for item in raw_cmd
+    ):
+        raise ValueError(f"{field_name} must be a list of non-empty strings")
+    return tuple(item.strip() for item in raw_cmd)
+
+
+def _parse_models(
+    raw_models: Any,
+    default_models: tuple[ModelSpec, ...] | None = None,
+    field_name: str = "opencode.models",
+) -> tuple[ModelSpec, ...]:
     if raw_models is None:
-        return OpenCodeConfig().models
+        return default_models if default_models is not None else OpenCodeConfig().models
     if not isinstance(raw_models, list) or not raw_models:
-        raise ValueError("opencode.models must be a non-empty list")
+        raise ValueError(f"{field_name} must be a non-empty list")
     specs: list[ModelSpec] = []
     for idx, entry in enumerate(raw_models):
         if isinstance(entry, str):
@@ -100,11 +152,118 @@ def _parse_models(raw_models: Any) -> tuple[ModelSpec, ...]:
             model_id = str(entry.get("id", "")).strip()
             is_free = bool(entry.get("free", True))
         else:
-            raise TypeError(f"opencode.models[{idx}] must be a string or mapping")
+            raise TypeError(f"{field_name}[{idx}] must be a string or mapping")
         if not model_id:
-            raise ValueError(f"opencode.models[{idx}].id cannot be empty")
+            raise ValueError(f"{field_name}[{idx}].id cannot be empty")
         specs.append(ModelSpec(id=model_id, free=is_free))
     return tuple(specs)
+
+
+def _parse_rotation(raw_rotation: Any) -> tuple[str, ...]:
+    if raw_rotation is None:
+        return ()
+    if not isinstance(raw_rotation, list):
+        raise ValueError("rotation must be a list of 'worker/model' strings")
+    entries: list[str] = []
+    for idx, item in enumerate(raw_rotation):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"rotation[{idx}] must be a non-empty string")
+        entries.append(item.strip())
+    return tuple(entries)
+
+
+def _interleave_models(
+    by_worker: dict[str, tuple[ModelSpec, ...]],
+) -> list[tuple[str, str, bool]]:
+    """Interleave OpenCode and Antigravity models cleanly for balanced failover."""
+    workers = list(by_worker.keys())
+    if len(workers) <= 1 or not ("opencode" in by_worker and "antigravity" in by_worker):
+        return [
+            (worker, m.id, m.free)
+            for worker, models in by_worker.items()
+            for m in models
+        ]
+
+    primary = list(by_worker["opencode"])
+    secondary = list(by_worker["antigravity"])
+    merged: list[tuple[str, str, bool]] = []
+    p_idx = 0
+    s_idx = 0
+    if primary:
+        merged.append(("opencode", primary[0].id, primary[0].free))
+        p_idx = 1
+    if secondary:
+        merged.append(("antigravity", secondary[0].id, secondary[0].free))
+        s_idx = 1
+    while p_idx < len(primary) or s_idx < len(secondary):
+        for _ in range(2):
+            if p_idx < len(primary):
+                merged.append(("opencode", primary[p_idx].id, primary[p_idx].free))
+                p_idx += 1
+        if s_idx < len(secondary):
+            merged.append(("antigravity", secondary[s_idx].id, secondary[s_idx].free))
+            s_idx += 1
+
+    for worker, models in by_worker.items():
+        if worker in ("opencode", "antigravity"):
+            continue
+        for m in models:
+            merged.append((worker, m.id, m.free))
+    return merged
+
+
+def _worker_model_key(worker: str, model_id: str) -> str:
+    prefix = f"{worker}/"
+    return model_id if model_id.startswith(prefix) else f"{prefix}{model_id}"
+
+
+def worker_model_specs(
+    config: MeshConfig,
+    worker_names: list[str] | None = None,
+) -> list[tuple[str, str, bool]]:
+    """Return ordered `(worker, model_id, free)` entries across active adapters."""
+    by_worker: dict[str, tuple[ModelSpec, ...]] = {}
+    if worker_names is None:
+        by_worker["opencode"] = config.opencode.models
+        if config.antigravity.enabled:
+            by_worker["antigravity"] = config.antigravity.models
+    else:
+        for name in worker_names:
+            if name == "antigravity":
+                if config.antigravity.enabled:
+                    by_worker["antigravity"] = config.antigravity.models
+            else:
+                # Custom/test adapters (e.g. FakeWorkerAdapter named "opencode")
+                # continue to inherit opencode.models.
+                by_worker[name] = config.opencode.models
+
+    default_order = _interleave_models(by_worker)
+    if not config.rotation:
+        return default_order
+
+    lookup: dict[str, tuple[str, str, bool]] = {}
+    for item in default_order:
+        worker, model_id, _free = item
+        lookup[_worker_model_key(worker, model_id)] = item
+        lookup[f"{worker}/{model_id}"] = item
+
+    ordered: list[tuple[str, str, bool]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw_key in config.rotation:
+        entry = lookup.get(raw_key)
+        if entry is None:
+            continue
+        pair = (entry[0], entry[1])
+        if pair in seen:
+            continue
+        seen.add(pair)
+        ordered.append(entry)
+    for entry in default_order:
+        pair = (entry[0], entry[1])
+        if pair not in seen:
+            seen.add(pair)
+            ordered.append(entry)
+    return ordered
 
 
 def load_config(config_path: Path | str | None = None) -> MeshConfig:
@@ -201,19 +360,69 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
         ),
         cooldown_base_seconds=cooldown_base,
         cooldown_max_seconds=cooldown_max,
+        checkpoint_interval_seconds=_parse_int(
+            sch_raw.get("checkpoint_interval_seconds", 900),
+            "scheduler.checkpoint_interval_seconds",
+            minimum=0,
+        ),
+        keep_awake=bool(sch_raw.get("keep_awake", False)),
     )
 
     oc_raw = raw.get("opencode") or {}
     binary = str(oc_raw.get("binary", "opencode")).strip() or "opencode"
     opencode = OpenCodeConfig(
         binary=binary,
-        models=_parse_models(oc_raw.get("models")),
+        models=_parse_models(
+            oc_raw.get("models"),
+            default_models=OpenCodeConfig().models,
+            field_name="opencode.models",
+        ),
+        stop_command=_parse_stop_command(
+            oc_raw.get("stop_command"), "opencode.stop_command"
+        ),
     )
+
+    ag_raw = raw.get("antigravity") or {}
+    if not isinstance(ag_raw, dict):
+        raise ValueError("antigravity must be a YAML mapping")
+    ag_enabled = bool(ag_raw.get("enabled", True))
+    ag_binary = str(ag_raw.get("binary", "agy")).strip() or "agy"
+    antigravity = AntigravityConfig(
+        enabled=ag_enabled,
+        binary=ag_binary,
+        sandbox=bool(ag_raw.get("sandbox", False)),
+        reserve_percent=_parse_percent(
+            ag_raw.get("reserve_percent", 5.0), "antigravity.reserve_percent"
+        ),
+        weekly_reserve_percent=_parse_percent(
+            ag_raw.get("weekly_reserve_percent", 5.0),
+            "antigravity.weekly_reserve_percent",
+        ),
+        save_at_percent=_parse_percent(
+            ag_raw.get("save_at_percent", 1.0), "antigravity.save_at_percent"
+        ),
+        usage_poll_seconds=_parse_int(
+            ag_raw.get("usage_poll_seconds", 180),
+            "antigravity.usage_poll_seconds",
+            minimum=10,
+        ),
+        stop_command=_parse_stop_command(
+            ag_raw.get("stop_command"), "antigravity.stop_command"
+        ),
+        models=_parse_models(
+            ag_raw.get("models"),
+            default_models=AntigravityConfig().models,
+            field_name="antigravity.models",
+        ),
+    )
+    rotation = _parse_rotation(raw.get("rotation"))
 
     return MeshConfig(
         db_path=db_path,
         server=server,
         scheduler=scheduler,
         opencode=opencode,
+        antigravity=antigravity,
+        rotation=rotation,
         source_path=resolved_file,
     )

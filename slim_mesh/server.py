@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from slim_mesh.config import MeshConfig
+from slim_mesh.config import MeshConfig, worker_model_specs
 from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.worktree import discard_task_worktree, get_task_diff, merge_task_branch
@@ -110,11 +110,7 @@ def _verify_auth(
 def _worker_model_specs(
     scheduler: MeshScheduler, config: MeshConfig
 ) -> list[tuple[str, str, bool]]:
-    return [
-        (adapter.name, m.id, m.free)
-        for adapter in scheduler.adapters
-        for m in config.opencode.models
-    ]
+    return worker_model_specs(config, [adapter.name for adapter in scheduler.adapters])
 
 
 def _build_snapshot(
@@ -133,7 +129,11 @@ def _build_snapshot(
         "last_cycle_at": scheduler.last_cycle_at,
         "tasks": db.list_tasks(limit=200),
         "cooldowns": db.list_cooldowns(),
-        "models": [{"id": m.id, "free": m.free} for m in config.opencode.models],
+        "worker_quota": scheduler.quota_snapshot(),
+        "models": [
+            {"worker": w, "id": m_id, "free": is_free}
+            for w, m_id, is_free in specs
+        ],
         "model_stats": db.list_models_with_stats(specs),
     }
 
@@ -390,9 +390,14 @@ def create_app(
 
     @app.get("/api/cooldowns", dependencies=[Depends(_verify_auth)])
     def get_cooldowns() -> dict[str, Any]:
+        specs = _worker_model_specs(mesh_scheduler, config)
         return {
             "cooldowns": mesh_db.list_cooldowns(),
-            "models": [{"id": m.id, "free": m.free} for m in config.opencode.models],
+            "worker_quota": mesh_scheduler.quota_snapshot(),
+            "models": [
+                {"worker": w, "id": m_id, "free": is_free}
+                for w, m_id, is_free in specs
+            ],
         }
 
     @app.get("/api/models", dependencies=[Depends(_verify_auth)])
@@ -434,9 +439,8 @@ def create_app(
     def reset_rotation(payload: ResetRotationRequest | None = None) -> dict[str, Any]:
         req = payload or ResetRotationRequest()
         pairs = [
-            (adapter.name, m.id)
-            for adapter in mesh_scheduler.adapters
-            for m in config.opencode.models
+            (w, m_id)
+            for w, m_id, _free in _worker_model_specs(mesh_scheduler, config)
         ]
         mesh_db.reset_model_rotation(pairs, clear_disabled=req.clear_disabled)
         mesh_scheduler.wake()

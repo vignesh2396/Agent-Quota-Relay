@@ -69,6 +69,8 @@ def _run_git(
 
 _WORKTREE_DIR_NAME = ".mesh_worktrees"
 _EXCLUDE_ENTRY = f"{_WORKTREE_DIR_NAME}/"
+_NOTES_DIR_NAME = ".slim_mesh"
+_NOTES_EXCLUDE_ENTRY = f"{_NOTES_DIR_NAME}/"
 _EXCLUDED_WORKTREE_PATTERNS = frozenset(
     {
         _WORKTREE_DIR_NAME,
@@ -310,6 +312,80 @@ def _git_commit_identity_args(worktree_path: Path) -> list[str]:
     return args
 
 
+def write_worktree_notes(worktree_path: Path | str, content: str) -> Path:
+    """Persist structured handoff NOTES.md inside an excluded `.slim_mesh/` dir."""
+    wt = Path(worktree_path)
+    ensure_local_exclude(wt, pattern=_NOTES_EXCLUDE_ENTRY)
+    notes_dir = wt / _NOTES_DIR_NAME
+    notes_dir.mkdir(parents=True, exist_ok=True)
+    notes_path = notes_dir / "NOTES.md"
+    notes_path.write_text(content.strip() + "\n", encoding="utf-8")
+    return notes_path
+
+
+def read_worktree_notes(worktree_path: Path | str) -> str:
+    """Return existing `.slim_mesh/NOTES.md` handoff notes, or empty string."""
+    notes_path = Path(worktree_path) / _NOTES_DIR_NAME / "NOTES.md"
+    if not notes_path.is_file():
+        return ""
+    try:
+        return notes_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def checkpoint_worktree_changes(
+    worktree_path: Path | str,
+    task_id: str,
+    reason: str = "periodic checkpoint",
+) -> CommitResult:
+    """Save WIP edits with hooks and fsmonitor disabled so nothing is lost."""
+    wt = Path(worktree_path)
+    status = _run_git(
+        ["-c", "core.fsmonitor=false", "status", "--porcelain"], cwd=wt, timeout=15
+    )
+    if status.returncode != 0 or not status.stdout.strip():
+        return CommitResult(has_changes=False, diff_stat="", commit_sha="")
+
+    add_proc = _run_git(
+        ["-c", "core.fsmonitor=false", "add", "-A"], cwd=wt, timeout=20
+    )
+    if add_proc.returncode != 0:
+        detail = (add_proc.stderr or add_proc.stdout).strip()
+        raise RuntimeError(f"git add checkpoint failed: {detail}")
+
+    short_reason = reason.strip().splitlines()[0][:64]
+    identity = _git_commit_identity_args(wt)
+    commit_proc = _run_git(
+        [
+            "-c",
+            "core.fsmonitor=false",
+            *identity,
+            "commit",
+            "--no-verify",
+            "-m",
+            f"slim-mesh(wip:{task_id}): {short_reason}",
+        ],
+        cwd=wt,
+        timeout=20,
+    )
+    if commit_proc.returncode != 0:
+        detail = (commit_proc.stderr or commit_proc.stdout).strip()
+        raise RuntimeError(f"git checkpoint commit failed: {detail}")
+
+    head_proc = _run_git(["rev-parse", "--short", "HEAD"], cwd=wt, timeout=10)
+    commit_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    stat_proc = _run_git(
+        ["show", "--stat", "--format=", "HEAD"], cwd=wt, timeout=15
+    )
+    diff_stat = stat_proc.stdout.strip() if stat_proc.returncode == 0 else ""
+    return CommitResult(
+        has_changes=True,
+        diff_stat=diff_stat,
+        commit_sha=commit_sha,
+    )
+
+
 def commit_worktree_changes(
     worktree_path: Path | str,
     task_id: str,
@@ -471,6 +547,26 @@ def merge_branches_into_worktree(
     return True, [], "No subtask branch commits required merging."
 
 
+def _format_checkout_error(target_base: str, detail: str) -> str:
+    """Format a checkout failure with actionable guidance for linked worktrees."""
+    base_msg = f"Failed to checkout {target_base}: {detail}"
+    lower = detail.lower()
+    if "already used by worktree" not in lower and "already checked out at" not in lower:
+        return base_msg
+    if target_base.startswith("rsi/"):
+        proposal_id = target_base.removeprefix("rsi/").strip()
+        if proposal_id and "/" not in proposal_id:
+            return (
+                f"{base_msg}. This branch is already checked out in another worktree; "
+                f'for RSI proposals, use "Sync AQR →" in the RSI dashboard '
+                f"(or run `rsi propose sync-agent {proposal_id}`) instead of merging here."
+            )
+    return (
+        f"{base_msg}. This branch is already checked out in another worktree; "
+        "switch that worktree off the branch or merge from inside it."
+    )
+
+
 def merge_task_branch(
     repo_path: Path | str,
     branch_name: str,
@@ -500,7 +596,8 @@ def merge_task_branch(
             if co.returncode != 0:
                 detail = (co.stderr or co.stdout).strip()
                 return MergeResult(
-                    merged=False, message=f"Failed to checkout {target_base}: {detail}"
+                    merged=False,
+                    message=_format_checkout_error(target_base, detail),
                 )
 
         identity = _git_commit_identity_args(repo_root)

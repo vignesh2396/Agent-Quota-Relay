@@ -220,6 +220,10 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 | `scheduler.cooldown_max_seconds` | `21600` | Maximum exponential backoff cap (`6h`). |
 | `opencode.binary` | `opencode` | Executable name or path resolved via `PATH`. |
 | `opencode.models` | 9 free v2 models | Ordered list of `{id: "...", free: true\|false}` entries. |
+| `antigravity.enabled` | `true` | Enables `AntigravityAdapter` when `agy` binary is found. |
+| `antigravity.binary` | `agy` | Executable name/path; auto-checks `~/.gemini/bin/agy.exe` on Windows. |
+| `antigravity.models` | 4 free models | Subset of `agy models` (`gemini-helium-{high,medium}`, `gemini-4-hydrogen-{high,medium}`). |
+| `rotation` | interleaved | Optional explicit list of `"worker/model"` keys overriding the default interleaved order. |
 
 ### Environment Variables
 | Variable | Purpose |

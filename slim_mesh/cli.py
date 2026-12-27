@@ -12,11 +12,13 @@ from datetime import UTC, datetime
 
 import uvicorn
 
-from slim_mesh.config import load_config
+from slim_mesh.awake import keep_awake
+from slim_mesh.config import load_config, worker_model_specs
 from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.server import create_app
-from slim_mesh.workers import OpenCodeAdapter
+from slim_mesh.usage import probe_agy_usage
+from slim_mesh.workers import AntigravityAdapter, OpenCodeAdapter
 from slim_mesh.worktree import discard_task_worktree, get_task_diff, merge_task_branch
 
 
@@ -42,6 +44,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--no-scheduler", action="store_true")
+    p_serve.add_argument(
+        "--keep-awake",
+        action="store_true",
+        help="Prevent Windows idle sleep while serving overnight queues",
+    )
 
     p_add = sub.add_parser("add", help="Queue a new coding task")
     p_add.add_argument("--title", required=True)
@@ -94,7 +101,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cd = sub.add_parser("cooldowns", help="Show or clear model cooldowns")
     p_cd.add_argument("--clear", action="store_true")
 
-    sub.add_parser("doctor", help="Check Python, git, OpenCode, config, and DB health")
+    p_doc = sub.add_parser(
+        "doctor", help="Check Python, git, OpenCode, config, and DB health"
+    )
+    p_doc.add_argument(
+        "--check-usage",
+        action="store_true",
+        help="Also run live `agy usage --json` probe (~15-20s)",
+    )
     return parser
 
 
@@ -112,7 +126,8 @@ def main(argv: list[str] | None = None) -> int:
             db=db,
             start_scheduler=not args.no_scheduler,
         )
-        uvicorn.run(app, host=host, port=port)
+        with keep_awake(bool(args.keep_awake or config.scheduler.keep_awake)):
+            uvicorn.run(app, host=host, port=port)
         return 0
 
     if args.command == "add":
@@ -166,7 +181,8 @@ def main(argv: list[str] | None = None) -> int:
                 "counts": db.task_counts(),
                 "cooldowns": db.list_cooldowns(),
                 "models": [
-                    {"id": m.id, "free": m.free} for m in config.opencode.models
+                    {"worker": w, "id": m_id, "free": is_free}
+                    for w, m_id, is_free in worker_model_specs(config)
                 ],
             }
         )
@@ -293,11 +309,30 @@ def main(argv: list[str] | None = None) -> int:
         adapter = OpenCodeAdapter(binary=config.opencode.binary)
         oc_ok, oc_detail = adapter.is_available()
         checks["opencode"] = {"ok": oc_ok, "detail": oc_detail}
+        ag_adapter = AntigravityAdapter(
+            binary=config.antigravity.binary,
+            sandbox=config.antigravity.sandbox,
+        )
+        ag_ok, ag_detail = ag_adapter.is_available()
+        ag_report: dict[str, object] = {
+            "ok": ag_ok,
+            "enabled": config.antigravity.enabled,
+            "sandbox": config.antigravity.sandbox,
+            "reserve_percent": config.antigravity.reserve_percent,
+            "weekly_reserve_percent": config.antigravity.weekly_reserve_percent,
+            "detail": ag_detail,
+        }
+        if args.check_usage and ag_ok and config.antigravity.enabled:
+            exe = ag_adapter.resolve_binary()
+            if exe:
+                ag_report["usage"] = probe_agy_usage(exe).to_dict()
+        checks["antigravity"] = ag_report
         checks["config"] = str(config.source_path or "built-in defaults")
         checks["db_ok"] = db.integrity_check()
         checks["db_path"] = str(db.db_path)
         checks["models"] = [
-            {"id": m.id, "free": m.free} for m in config.opencode.models
+            {"worker": w, "id": m_id, "free": is_free}
+            for w, m_id, is_free in worker_model_specs(config)
         ]
         _print_json(checks)
         return 0

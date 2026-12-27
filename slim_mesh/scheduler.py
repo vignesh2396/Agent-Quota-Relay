@@ -14,20 +14,30 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from slim_mesh.config import MeshConfig, ModelSpec
+from slim_mesh.config import MeshConfig, ModelSpec, worker_model_specs
 from slim_mesh.db import MeshDB
 from slim_mesh.safety import RotatingRedactedLogger
-from slim_mesh.workers import OpenCodeAdapter, WorkerAdapter, summarize_opencode_line
+from slim_mesh.usage import QuotaCache, probe_agy_usage, run_stop_hook
+from slim_mesh.workers import (
+    AntigravityAdapter,
+    OpenCodeAdapter,
+    WorkerAdapter,
+    discover_antigravity_binary,
+    summarize_opencode_line,
+)
 from slim_mesh.worktree import (
     WorktreeInfo,
+    checkpoint_worktree_changes,
     commit_worktree_changes,
     create_task_worktree,
     get_repo_snapshot,
     get_worktree_progress,
     merge_branches_into_worktree,
     merge_task_branch,
+    read_worktree_notes,
     resolve_repo_root,
     run_test_gate,
+    write_worktree_notes,
 )
 
 
@@ -159,20 +169,60 @@ class MeshScheduler:
         adapters: list[WorkerAdapter] | None = None,
         clock: Callable[[], float] = time.time,
         logger: RotatingRedactedLogger | None = None,
+        quota_cache: QuotaCache | None = None,
     ) -> None:
         self.db = db
         self.config = config
-        self.adapters: list[WorkerAdapter] = (
-            list(adapters)
-            if adapters is not None
-            else [
+        self._clock = clock
+        self._quota_cache = quota_cache if quota_cache is not None else QuotaCache(clock=clock)
+        if adapters is not None:
+            self.adapters: list[WorkerAdapter] = list(adapters)
+        else:
+            default_adapters: list[WorkerAdapter] = [
                 OpenCodeAdapter(
                     binary=config.opencode.binary,
                     idle_timeout_seconds=config.scheduler.idle_timeout_seconds,
                 )
             ]
-        )
-        self._clock = clock
+            ag_exe = (
+                discover_antigravity_binary(config.antigravity.binary)
+                if config.antigravity.enabled
+                else None
+            )
+            if ag_exe:
+                default_adapters.append(
+                    AntigravityAdapter(
+                        binary=config.antigravity.binary,
+                        idle_timeout_seconds=config.scheduler.idle_timeout_seconds,
+                        sandbox=config.antigravity.sandbox,
+                    )
+                )
+                if quota_cache is None and not config.antigravity.stop_command:
+                    self._quota_cache.register(
+                        "antigravity",
+                        lambda exe=ag_exe: probe_agy_usage(
+                            exe, now=self._clock()
+                        ),
+                        ttl_seconds=float(config.antigravity.usage_poll_seconds),
+                    )
+            if quota_cache is None:
+                if config.antigravity.stop_command and config.antigravity.enabled:
+                    cmd = config.antigravity.stop_command
+                    self._quota_cache.register(
+                        "antigravity",
+                        lambda c=cmd: run_stop_hook(
+                            "antigravity", c, now=self._clock()
+                        ),
+                        ttl_seconds=60.0,
+                    )
+                if config.opencode.stop_command:
+                    cmd = config.opencode.stop_command
+                    self._quota_cache.register(
+                        "opencode",
+                        lambda c=cmd: run_stop_hook("opencode", c, now=self._clock()),
+                        ttl_seconds=60.0,
+                    )
+            self.adapters = default_adapters
         self._wake_event = threading.Event()
         self._state_lock = threading.Lock()
         self._active_tasks: dict[str, str] = {}
@@ -282,11 +332,9 @@ class MeshScheduler:
         return self.db.recover_orphaned_running_tasks()
 
     def _worker_model_specs(self) -> list[tuple[str, str, bool]]:
-        return [
-            (adapter.name, m.id, m.free)
-            for adapter in self.adapters
-            for m in self.config.opencode.models
-        ]
+        return worker_model_specs(
+            self.config, [adapter.name for adapter in self.adapters]
+        )
 
     def _candidate_pairs(
         self,
@@ -307,18 +355,71 @@ class MeshScheduler:
             pairs.append((adapter, ModelSpec(id=str(row["model"]), free=row["free"])))
         return pairs
 
+    def _worker_reserve_thresholds(self, worker: str) -> tuple[float, float]:
+        if worker == "antigravity":
+            return (
+                self.config.antigravity.reserve_percent,
+                self.config.antigravity.weekly_reserve_percent,
+            )
+        return 0.0, 0.0
+
+    def _worker_reserves(self, now: float) -> dict[str, tuple[float, str]]:
+        """Return `{worker: (until_ts, reason)}` from cached quota/stop probes."""
+        reserves: dict[str, tuple[float, str]] = {}
+        for adapter in self.adapters:
+            snap = self._quota_cache.get(adapter.name, refresh_if_stale=True)
+            if snap is None:
+                continue
+            r5, rw = self._worker_reserve_thresholds(adapter.name)
+            is_reserved, until_ts, reason = snap.evaluate_reserve(
+                reserve_percent=r5,
+                weekly_reserve_percent=rw,
+                now=now,
+            )
+            if is_reserved and until_ts is not None:
+                reserves[adapter.name] = (until_ts, reason)
+        return reserves
+
+    def quota_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Non-blocking snapshot of cached worker quota and reserve flags."""
+        now = self._clock()
+        out = self._quota_cache.snapshot_all(refresh_if_stale=True)
+        for worker, entry in out.items():
+            snap = self._quota_cache.get(worker, refresh_if_stale=False)
+            if snap is None:
+                continue
+            r5, rw = self._worker_reserve_thresholds(worker)
+            is_reserved, until_ts, reason = snap.evaluate_reserve(
+                reserve_percent=r5,
+                weekly_reserve_percent=rw,
+                now=now,
+            )
+            entry["reserved"] = is_reserved
+            entry["reserved_until"] = until_ts
+            entry["reserve_reason"] = reason
+            entry["reserve_percent"] = r5
+            entry["weekly_reserve_percent"] = rw
+        return out
+
     def _reserve_next_model(
         self,
         task_id: str,
         ordered: list[tuple[WorkerAdapter, ModelSpec]],
         cooldowns: dict[tuple[str, str], float],
         tried: set[tuple[str, str]],
+        reserved_workers: dict[str, tuple[float, str]] | None = None,
     ) -> tuple[WorkerAdapter, ModelSpec] | None:
+        blocked = reserved_workers or {}
         with self._state_lock:
             busy = {key for tid, key in self._reserved_models.items() if tid != task_id}
             for adapter, model in ordered:
                 key = (adapter.name, model.id)
-                if key in tried or key in cooldowns or key in busy:
+                if (
+                    key in tried
+                    or key in cooldowns
+                    or key in busy
+                    or adapter.name in blocked
+                ):
                     continue
                 self._reserved_models[task_id] = key
                 self._active_tasks[task_id] = _worker_model_label(
@@ -354,6 +455,15 @@ class MeshScheduler:
             )
         handoff = "\n\n".join(lines)
         self.db.update_task(task_id, handoff_context=handoff)
+        try:
+            write_worktree_notes(wt_info.worktree_path, handoff)
+        except Exception as exc:
+            self._log_diag(
+                "task.notes_write_failed",
+                str(exc),
+                level="warn",
+                task_id=task_id,
+            )
         return handoff
 
     def _park_waiting_quota(
@@ -478,7 +588,7 @@ class MeshScheduler:
         if not ordered:
             msg = (
                 "allow_free_models=False but no paid models are configured "
-                "under opencode.models."
+                "in slim_mesh.yaml (opencode.models / antigravity.models)."
                 if not allow_free
                 else "No enabled models available (all models are disabled)."
             )
@@ -492,19 +602,33 @@ class MeshScheduler:
             return {"task_id": task_id, "status": "FAILED", "error": msg}
 
         cooldowns = self.db.get_cooldown_map(now=now)
+        reserves = self._worker_reserves(now)
         ready = [
             (adapter, model)
             for adapter, model in ordered
             if (adapter.name, model.id) not in cooldowns
+            and adapter.name not in reserves
         ]
         if not ready:
-            earliest = min(
-                cooldowns[(adapter.name, model.id)] for adapter, model in ordered
+            untils = [
+                cooldowns[(adapter.name, model.id)]
+                for adapter, model in ordered
+                if (adapter.name, model.id) in cooldowns
+            ] + [
+                reserves[adapter.name][0]
+                for adapter, model in ordered
+                if adapter.name in reserves
+            ]
+            earliest = min(untils) if untils else now + self.config.scheduler.cooldown_base_seconds
+            reason = (
+                "; ".join(sorted({r[1] for r in reserves.values() if r[1]}))
+                if reserves
+                else "All eligible models are currently in quota cooldown"
             )
             return self._park_waiting_quota(
                 task_id,
                 earliest,
-                "All eligible models are currently in quota cooldown",
+                reason,
             )
 
         with self._state_lock:
@@ -553,6 +677,8 @@ class MeshScheduler:
         task_id = str(task["task_id"])
         allow_free = bool(task["allow_free_models"])
         handoff_context = str(task.get("handoff_context") or "")
+        if not handoff_context.strip():
+            handoff_context = read_worktree_notes(wt_info.worktree_path)
         last_quota_err = ""
         last_timeout_err = ""
         saw_quota = False
@@ -579,12 +705,17 @@ class MeshScheduler:
                 return {"task_id": task_id, "status": "FAILED", "error": msg}
 
             cooldowns = self.db.get_cooldown_map(now=cur_now)
-            picked = self._reserve_next_model(task_id, ordered, cooldowns, tried)
+            reserves = self._worker_reserves(cur_now)
+            picked = self._reserve_next_model(
+                task_id, ordered, cooldowns, tried, reserved_workers=reserves
+            )
             if picked is None:
                 untried_ready = [
                     (a, m)
                     for a, m in ordered
-                    if (a.name, m.id) not in tried and (a.name, m.id) not in cooldowns
+                    if (a.name, m.id) not in tried
+                    and (a.name, m.id) not in cooldowns
+                    and a.name not in reserves
                 ]
                 if untried_ready and not tried:
                     self.db.update_task(task_id, status="QUEUED")
@@ -643,6 +774,75 @@ class MeshScheduler:
                 task, wt_info, handoff_context, prompt_override=prompt_override
             )
             t0 = time.monotonic()
+            ckpt_stop = threading.Event()
+            ckpt_thread: threading.Thread | None = None
+            interval = int(self.config.scheduler.checkpoint_interval_seconds)
+            save_pct = (
+                float(self.config.antigravity.save_at_percent)
+                if adapter.name == "antigravity"
+                else 0.0
+            )
+            if interval > 0 or save_pct > 0:
+                def _checkpoint_loop(
+                    _stop: threading.Event = ckpt_stop,
+                    _wt: Path = wt_info.worktree_path,
+                    _worker: str = adapter.name,
+                    _interval: int = interval,
+                    _save_pct: float = save_pct,
+                ) -> None:
+                    last_ckpt = time.monotonic()
+                    near_saved = False
+                    while not _stop.wait(timeout=min(float(_interval or 60), 30.0)):
+                        now_m = time.monotonic()
+                        if _interval > 0 and (now_m - last_ckpt) >= _interval:
+                            last_ckpt = now_m
+                            try:
+                                res = checkpoint_worktree_changes(
+                                    _wt, task_id, "periodic checkpoint"
+                                )
+                                if res.has_changes:
+                                    self.db.add_event(
+                                        task_id,
+                                        "CHECKPOINT",
+                                        f"Saved WIP checkpoint {res.commit_sha}",
+                                    )
+                            except Exception as exc:
+                                self._log_diag(
+                                    "task.checkpoint_failed",
+                                    str(exc),
+                                    level="warn",
+                                    task_id=task_id,
+                                )
+                        if _save_pct > 0 and not near_saved:
+                            snap = self._quota_cache.get(_worker, refresh_if_stale=True)
+                            if snap is not None and snap.is_near_limit(
+                                _save_pct, now=self._clock()
+                            ):
+                                near_saved = True
+                                try:
+                                    checkpoint_worktree_changes(
+                                        _wt, task_id, f"low quota <= {_save_pct:.1f}%"
+                                    )
+                                    self.db.add_event(
+                                        task_id,
+                                        "CHECKPOINT",
+                                        f"Saved WIP checkpoint (quota <= {_save_pct:.1f}%)",
+                                        level="warn",
+                                    )
+                                except Exception as exc:
+                                    self._log_diag(
+                                        "task.checkpoint_failed",
+                                        str(exc),
+                                        level="warn",
+                                        task_id=task_id,
+                                    )
+
+                ckpt_thread = threading.Thread(
+                    target=_checkpoint_loop,
+                    name=f"slim-mesh-ckpt-{task_id}",
+                    daemon=True,
+                )
+                ckpt_thread.start()
             try:
                 run_kwargs: dict[str, Any] = {
                     "prompt": prompt_text,
@@ -655,6 +855,9 @@ class MeshScheduler:
                     run_kwargs["cancel_event"] = cancel_event
                 result = adapter.run_task(**run_kwargs)
             finally:
+                ckpt_stop.set()
+                if ckpt_thread is not None:
+                    ckpt_thread.join(timeout=2.0)
                 duration = max(0.0, time.monotonic() - t0)
                 with self._state_lock:
                     self._active_cancels.pop(task_id, None)
@@ -820,20 +1023,31 @@ class MeshScheduler:
         final_now = self._clock()
         all_enabled = self._candidate_pairs(allow_free_models=allow_free, now=final_now)
         refreshed = self.db.get_cooldown_map(now=final_now)
+        final_reserves = self._worker_reserves(final_now)
         active_untils = [
             refreshed[(adapter.name, model.id)]
             for adapter, model in all_enabled
             if (adapter.name, model.id) in refreshed
+        ] + [
+            final_reserves[adapter.name][0]
+            for adapter, model in all_enabled
+            if adapter.name in final_reserves
         ]
         earliest = (
             min(active_untils)
             if active_untils
             else final_now + self.config.scheduler.cooldown_base_seconds
         )
+        reserve_note = (
+            "; ".join(sorted({r[1] for r in final_reserves.values() if r[1]}))
+            if final_reserves and not last_quota_err
+            else ""
+        )
         return self._park_waiting_quota(
             task_id,
             earliest,
-            f"All eligible models hit quota limits ({last_quota_err or last_timeout_err or '429'})",
+            reserve_note
+            or f"All eligible models hit quota limits ({last_quota_err or last_timeout_err or '429'})",
         )
 
     def plan_subtasks(
@@ -849,10 +1063,12 @@ class MeshScheduler:
         now = self._clock()
         ordered = self._candidate_pairs(allow_free_models=allow_free_models, now=now)
         cooldowns = self.db.get_cooldown_map(now=now)
+        reserves = self._worker_reserves(now)
         eligible = [
             (adapter, model)
             for adapter, model in ordered
             if (adapter.name, model.id) not in cooldowns
+            and adapter.name not in reserves
         ]
         if not eligible:
             raise RuntimeError(
