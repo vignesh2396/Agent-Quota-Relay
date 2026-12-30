@@ -263,9 +263,10 @@ def test_interleaved_rotation_and_config_override(tmp_path: Path) -> None:
         ("opencode", "opencode/iceman-free"),
         ("antigravity", "gemini-4-hydrogen-medium"),
         ("opencode", "opencode/muse-ember-1.1-free"),
-        ("opencode", "opencode/subq-savant-1.4-free"),
+        ("github_copilot", "fusion"),
+        ("codex", "gpt-6.2-sol"),
     ]
-    assert all(is_free for _w, _m, is_free in specs)
+    assert [is_free for _w, _m, is_free in specs] == [True] * 12 + [False, False]
 
     # Explicit rotation puts chosen entries first and appends leftovers.
     cfg_path.write_text(
@@ -285,7 +286,9 @@ def test_interleaved_rotation_and_config_override(tmp_path: Path) -> None:
         "    - id: opencode/a\n"
         "      free: true\n"
         "    - id: opencode/big-pickle\n"
-        "      free: true\n",
+        "      free: true\n"
+        "github_copilot:\n  enabled: false\n"
+        "codex:\n  enabled: false\n",
         encoding="utf-8",
     )
     cfg_rot = load_config(cfg_path)
@@ -299,7 +302,10 @@ def test_interleaved_rotation_and_config_override(tmp_path: Path) -> None:
 
     # Disabling antigravity excludes its models.
     cfg_path.write_text(
-        "db_path: ./test.db\nantigravity:\n  enabled: false\n",
+        "db_path: ./test.db\n"
+        "antigravity:\n  enabled: false\n"
+        "github_copilot:\n  enabled: false\n"
+        "codex:\n  enabled: false\n",
         encoding="utf-8",
     )
     cfg_off = load_config(cfg_path)

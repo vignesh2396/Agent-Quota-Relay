@@ -1,4 +1,4 @@
-"""Slim Mesh — quota-aware task queue & OpenCode auto-resume orchestrator."""
+"""Slim Mesh — quota-aware multi-worker coding task queue and orchestrator."""
 
 from slim_mesh.config import MeshConfig, load_config
 from slim_mesh.db import MeshDB

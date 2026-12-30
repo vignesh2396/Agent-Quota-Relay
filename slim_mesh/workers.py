@@ -1,4 +1,4 @@
-"""Pluggable WorkerAdapter interface and OpenCode CLI adapter."""
+"""Pluggable worker adapters for coding-agent CLIs."""
 
 from __future__ import annotations
 
@@ -796,6 +796,248 @@ class AntigravityAdapter(WorkerAdapter):
             idle_timeout_seconds=self.idle_timeout_seconds,
             line_summarizer=summarize_antigravity_line,
             output_formatter=extract_antigravity_response,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
+
+
+def discover_cli_binary(configured: str) -> str | None:
+    """Resolve a CLI by configured path or executable name."""
+    raw = (configured or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    has_sep = os.sep in raw or (os.altsep is not None and os.altsep in raw)
+    if has_sep or candidate.is_file():
+        return str(candidate) if candidate.is_file() else None
+    return shutil.which(raw)
+
+
+def _probe_cli_version(binary: str, args: list[str], label: str) -> tuple[bool, str]:
+    exe = discover_cli_binary(binary)
+    if not exe:
+        return False, f"'{binary}' not found on PATH."
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+        version = lines[0] if lines else "unknown"
+        if proc.returncode == 0:
+            return True, f"{exe} ({version})"
+        return False, f"{exe} returned exit {proc.returncode}: {version}"
+    except Exception as exc:
+        return False, f"Failed to probe {label}: {exc}"
+
+
+def summarize_plain_cli_line(line: str) -> tuple[str, bool]:
+    """Keep non-structured CLI output available for logs and result text."""
+    return line.strip(), False
+
+
+def summarize_codex_line(line: str) -> tuple[str, bool]:
+    """Summarize one JSONL event from `codex exec --json`."""
+    stripped = line.strip()
+    if not stripped:
+        return "", False
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return stripped, False
+    if not isinstance(payload, dict):
+        return "", False
+
+    event = str(payload.get("type") or "").lower()
+    if event in ("error", "turn.failed"):
+        return _extract_error_message(
+            payload.get("error") or payload.get("message"),
+            stripped,
+        ), True
+    if event == "item.completed":
+        item = payload.get("item")
+        if not isinstance(item, dict):
+            return "", False
+        item_type = str(item.get("type") or "").lower()
+        if item_type == "agent_message":
+            return str(item.get("text") or "").strip(), False
+        if item_type == "command_execution":
+            command = str(item.get("command") or "").strip()
+            return (f"[command] {command}" if command else "[command]"), False
+    if event == "turn.completed":
+        return "[turn] completed", False
+    return "", False
+
+
+def extract_codex_response(stdout_lines: list[str]) -> str:
+    """Extract completed assistant messages from Codex JSONL output."""
+    messages: list[str] = []
+    for line in stdout_lines:
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict) or payload.get("type") != "item.completed":
+            continue
+        item = payload.get("item")
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "agent_message"
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+        ):
+            messages.append(item["text"].strip())
+    return "\n".join(messages) if messages else "\n".join(stdout_lines)
+
+
+class GitHubCopilotAdapter(WorkerAdapter):
+    """Runs GitHub Copilot CLI headlessly in the task worktree."""
+
+    name = "github_copilot"
+
+    def __init__(
+        self,
+        binary: str = "copilot",
+        idle_timeout_seconds: int | None = None,
+    ) -> None:
+        self.binary = binary
+        self.idle_timeout_seconds = idle_timeout_seconds
+
+    @property
+    def capabilities(self) -> WorkerCapabilities:
+        return WorkerCapabilities(supports_cancel=True)
+
+    def resolve_binary(self) -> str | None:
+        return discover_cli_binary(self.binary)
+
+    def is_available(self) -> tuple[bool, str]:
+        return _probe_cli_version(self.binary, ["version"], "GitHub Copilot CLI")
+
+    def run_task(
+        self,
+        prompt: str,
+        model: str,
+        worktree_path: Path,
+        timeout_seconds: int,
+        on_log: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RunResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return RunResult(
+                status="error",
+                error="Cancelled by request",
+                cancelled=True,
+                model=model,
+                worker=self.name,
+            )
+        exe = self.resolve_binary()
+        if not exe:
+            return RunResult(
+                status="error",
+                error=f"GitHub Copilot CLI '{self.binary}' not found on PATH.",
+                model=model,
+                worker=self.name,
+            )
+
+        cmd = [exe, "--model", model]
+        if model == "fusion":
+            cmd.extend(["--fusion-tier", "standard"])
+        cmd.extend(
+            [
+                "--allow-all-tools",
+                "-p",
+                f"{_SANDBOX_SAFETY_PREAMBLE}{prompt}",
+            ]
+        )
+        return _run_streaming_cli(
+            worker_name=self.name,
+            label="GitHub Copilot",
+            cmd=cmd,
+            model=model,
+            worktree_path=worktree_path,
+            timeout_seconds=timeout_seconds,
+            idle_timeout_seconds=self.idle_timeout_seconds,
+            line_summarizer=summarize_plain_cli_line,
+            on_log=on_log,
+            cancel_event=cancel_event,
+        )
+
+
+class CodexAdapter(WorkerAdapter):
+    """Runs OpenAI Codex CLI with workspace-write sandboxing."""
+
+    name = "codex"
+
+    def __init__(
+        self,
+        binary: str = "codex",
+        idle_timeout_seconds: int | None = None,
+    ) -> None:
+        self.binary = binary
+        self.idle_timeout_seconds = idle_timeout_seconds
+
+    @property
+    def capabilities(self) -> WorkerCapabilities:
+        return WorkerCapabilities(supports_cancel=True)
+
+    def resolve_binary(self) -> str | None:
+        return discover_cli_binary(self.binary)
+
+    def is_available(self) -> tuple[bool, str]:
+        return _probe_cli_version(self.binary, ["--version"], "Codex CLI")
+
+    def run_task(
+        self,
+        prompt: str,
+        model: str,
+        worktree_path: Path,
+        timeout_seconds: int,
+        on_log: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RunResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return RunResult(
+                status="error",
+                error="Cancelled by request",
+                cancelled=True,
+                model=model,
+                worker=self.name,
+            )
+        exe = self.resolve_binary()
+        if not exe:
+            return RunResult(
+                status="error",
+                error=f"Codex CLI '{self.binary}' not found on PATH.",
+                model=model,
+                worker=self.name,
+            )
+
+        cmd = [
+            exe,
+            "exec",
+            "--model",
+            model,
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "never",
+            "--json",
+            f"{_SANDBOX_SAFETY_PREAMBLE}{prompt}",
+        ]
+        return _run_streaming_cli(
+            worker_name=self.name,
+            label="Codex",
+            cmd=cmd,
+            model=model,
+            worktree_path=worktree_path,
+            timeout_seconds=timeout_seconds,
+            idle_timeout_seconds=self.idle_timeout_seconds,
+            line_summarizer=summarize_codex_line,
+            output_formatter=extract_codex_response,
             on_log=on_log,
             cancel_event=cancel_event,
         )

@@ -6,7 +6,7 @@ When your active model hits a daily limit or `429` rate limit, Agent Quota Relay
 
 Each task runs inside an isolated `mesh/<task_id>` git worktree, passes an optional test gate, and streams live progress, cooldown countdowns, and colored git diffs to a single-file FastAPI + SSE dashboard at `http://127.0.0.1:8765`.
 
-> **v1 Worker:** Ships with **OpenCode v2 CLI** (`@opencode/cli`). A pluggable `WorkerAdapter` interface is built in for adding Antigravity, GitHub Copilot, Cline CLI, or custom agents next.
+> **Workers:** Supports OpenCode v2, Antigravity, GitHub Copilot CLI, and OpenAI Codex CLI. Each installed, enabled CLI can participate in model failover.
 >
 > **Package / CLI name note:** The Python package, CLI command, and environment variables use `slim_mesh` / `slim-mesh` / `SLIM_MESH_*`.
 
@@ -26,7 +26,7 @@ SQLite WAL queue (slim_mesh.db) ──► Scheduler Loop (slim_mesh/scheduler.py
    branch mesh/<task_id>                            ──► Park in WAITING_QUOTA
                   │                                     (auto-resume at cooldown_until)
                   ▼
-   OpenCodeAdapter (Model A → B → C on 429)
+   OpenCode / Copilot / Codex / Antigravity (model failover on quota)
                   │
                   ▼
    Optional test_cmd  ──►  Commit on mesh/<task_id>
@@ -52,14 +52,12 @@ SQLite WAL queue (slim_mesh.db) ──► Scheduler Loop (slim_mesh/scheduler.py
 ### 1. Prerequisites
 - **Python 3.12+**
 - **Git** (available on `PATH`)
-- **Node.js & npm** (to install the OpenCode CLI)
-- **[OpenCode v2 CLI](https://opencode.ai):**
-  ```bash
-  npm install -g @opencode/cli
-  opencode --version
-  opencode models
-  ```
-  > If npm warns about `@opencode/cli` install scripts not being covered by `allowScripts`, you can still verify it works by running `opencode --version` and `opencode models` (or allow it once with `npm install -g --allow-scripts=@opencode/cli`).
+- At least one worker CLI:
+  - **[OpenCode v2](https://opencode.ai):** `npm install -g @opencode/cli` (requires Node.js & npm), then run `opencode --version` and `opencode models`.
+  - **GitHub Copilot CLI:** Install with `npm install -g @github/copilot` and authenticate.
+  - **Codex CLI:** Install with `npm install -g @openai/codex` and authenticate.
+  - **Antigravity CLI:** Supported when installed and authenticated.
+  > If npm warns that OpenCode install scripts are not covered by `allowScripts`, verify with `opencode --version` and `opencode models`, or allow it once with `npm install -g --allow-scripts=@opencode/cli`.
 
 ### 2. Clone & Install
 
@@ -98,6 +96,7 @@ opencode:
 ```
 
 Models are tried **top to bottom**. Set `free: false` on paid models so you can uncheck **Allow free models** (or pass `--no-free`) for private tasks.
+GitHub Copilot and Codex models are listed under `github_copilot.models` and `codex.models`; the defaults are Copilot Fusion (`fusion`) and Codex `gpt-6.2-sol`. Both are marked paid. Each provider runs only when its CLI is installed and enabled.
 
 ### 4. Verify Your Setup
 ```bash
@@ -105,7 +104,7 @@ slim-mesh doctor
 ```
 *(Or `python -m slim_mesh doctor`.)*
 
-Expected output shows `"ok": true` for both `git` and `opencode`, your resolved `config` path, `"db_ok": true`, and your configured `models` list.
+Expected output shows `"ok": true` for `git` and each installed worker CLI, your resolved `config` path, `"db_ok": true`, and your configured `models` list.
 
 ### 5. Start the Dashboard & Auto-Resume Scheduler
 ```bash
@@ -121,7 +120,7 @@ Open **`http://127.0.0.1:8765`** in your browser.
 
 - **Double-click (no arguments):** Starts the server and opens the dashboard once `/api/health` is ready (or opens the existing dashboard and exits if already running on the configured port). Press `Ctrl+C` or close the console window to stop. Pass `--no-browser` to skip launching a browser.
 - **Terminal / CLI mode:** Supports all subcommands (`slim-mesh.exe doctor`, `slim-mesh.exe serve`, `slim-mesh.exe add ...`, `slim-mesh.exe list`, etc.).
-- **`PATH` prerequisites:** Python is not required to run `slim-mesh.exe`, but **`git`** and at least one worker CLI (**`opencode`**, plus optional **`agy`**) must be available on `PATH`. Run `slim-mesh.exe doctor` to verify.
+- **`PATH` prerequisites:** Python is not required to run `slim-mesh.exe`, but **`git`** and at least one enabled worker CLI (`opencode`, `agy`, `copilot`, or `codex`) must be available on `PATH`. Run `slim-mesh.exe doctor` to verify.
 - **Config & data location:** When running as `slim-mesh.exe`, configuration is resolved in order:
   1. `--config <path>`
   2. `SLIM_MESH_CONFIG` environment variable
@@ -241,10 +240,16 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 | `scheduler.cooldown_base_seconds` | `300` | Initial cooldown duration (`5m`). |
 | `scheduler.cooldown_max_seconds` | `21600` | Maximum exponential backoff cap (`6h`). |
 | `opencode.binary` | `opencode` | Executable name or path resolved via `PATH`. |
-| `opencode.models` | 9 free v2 models | Ordered list of `{id: "...", free: true\|false}` entries. |
+| `opencode.models` | 8 free v2 models | Ordered list of `{id: "...", free: true\|false}` entries. |
 | `antigravity.enabled` | `true` | Enables `AntigravityAdapter` when `agy` binary is found. |
 | `antigravity.binary` | `agy` | Executable name/path; auto-checks `~/.gemini/bin/agy.exe` on Windows. |
 | `antigravity.models` | 4 free models | Subset of `agy models` (`gemini-helium-{high,medium}`, `gemini-4-hydrogen-{high,medium}`). |
+| `github_copilot.enabled` | `true` | Enables GitHub Copilot CLI when its binary is found. |
+| `github_copilot.binary` | `copilot` | Executable name/path resolved via `PATH`. |
+| `github_copilot.models` | Copilot Fusion | Ordered list of `{id: "...", free: true\|false}` entries. |
+| `codex.enabled` | `true` | Enables Codex CLI when its binary is found. |
+| `codex.binary` | `codex` | Executable name/path resolved via `PATH`. |
+| `codex.models` | `gpt-6.2-sol` | Ordered list of `{id: "...", free: true\|false}` entries. |
 | `rotation` | interleaved | Optional explicit list of `"worker/model"` keys overriding the default interleaved order. |
 
 ### Environment Variables
@@ -275,6 +280,7 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 
 - **Free model retention:** Free OpenCode tiers impose unpublished daily limits and may log or retain prompts upstream. Uncheck **Allow free models** (or pass `--no-free`) for sensitive tasks once you add a paid model with `free: false`.
 - **Secret redaction:** Common API keys and tokens are redacted from stored event logs and error messages before hitting SQLite.
+- **Worker permissions:** Copilot runs with `--allow-all-tools`, so it can use its tools without per-action approval; run it only against trusted repositories. Codex runs with the `workspace-write` sandbox and approvals disabled. Both are launched from the per-task worktree.
 - **Isolated git worktrees:** Tasks run inside `<target-repo>/.mesh_worktrees/<task_id>` on branch `mesh/<task_id>`, leaving your checked-out working tree untouched until you merge. Creating a task worktree idempotently adds `.mesh_worktrees/` to the target repo's `.git/info/exclude` (via `git rev-parse --git-path info/exclude`, including linked worktrees), and the `.mesh_worktrees/` parent directory is removed once its last task worktree is removed or creation fails. A post-run containment check flags `CONTAINMENT_VIOLATION` (`FAILED`) if a worker modifies or commits to the main repo directly.
 - **Mid-run failover & handoff:** Structured quota error events and stderr 429s abort immediately instead of waiting for timeout, stalled/timed-out models rotate to the next eligible model with a short cooldown, and partial worktree progress + recent logs are persisted in SQLite (`handoff_context`) for the next model or `WAITING_QUOTA` auto-resume.
 - **Safe test gate:** `test_cmd` executes with `shell=False` via `shlex.split` and is checked against a dangerous-command blocklist before running.
@@ -285,18 +291,18 @@ Copy [slim_mesh.yaml.example](slim_mesh.yaml.example) to `slim_mesh.yaml` (gitig
 
 ## Troubleshooting
 
-- **`opencode` not found in `slim-mesh doctor`:** Install with `npm install -g @opencode/cli`, open a new terminal so `PATH` refreshes, and confirm `opencode --version` works. You can also set `opencode.binary` in `slim_mesh.yaml` to the full path of `opencode` / `opencode.CMD`.
+- **Worker CLI not found in `slim-mesh doctor`:** Install the provider CLI, open a new terminal so `PATH` refreshes, and confirm its version command works. You can set its `binary` field in `slim_mesh.yaml` to a full path.
 - **Port `8765` already in use:** Start on another port with `slim-mesh serve --port 8766` (or update `server.port` in `slim_mesh.yaml`).
 - **Every task jumps straight to `WAITING_QUOTA`:** All configured models are in cooldown. Check the header countdown pills or run `slim-mesh cooldowns`. Free-tier quotas rotate; run `opencode models` to update your list or run `slim-mesh cooldowns --clear` to test early.
 - **Merge blocked / conflict:** Inspect `slim-mesh diff <task_id>`, commit or stash changes in your target repo, and retry **Merge** (or merge `mesh/<task_id>` manually with git).
-- **Task fails with `allow_free_models=False` error:** Add at least one model with `free: false` under `opencode.models` in `slim_mesh.yaml` before unchecking **Allow free models**.
+- **Task fails with `allow_free_models=False` error:** Add at least one model with `free: false` under an enabled provider's `models` list before unchecking **Allow free models**.
 - **Target repo error:** The target directory must already be a valid git repository with at least one commit on its base branch.
 
 ---
 
 ## Extending With More Coding Agents
 
-To add another worker (e.g., Antigravity, GitHub Copilot CLI, Cline CLI, or a custom agent), subclass `WorkerAdapter` in `slim_mesh/workers.py` and pass it in `adapters=[...]` to `MeshScheduler`:
+To add another worker (e.g., Cline CLI or a custom agent), subclass `WorkerAdapter` in `slim_mesh/workers.py` and pass it in `adapters=[...]` to `MeshScheduler`:
 
 ```python
 from collections.abc import Callable
@@ -340,7 +346,7 @@ slim_mesh/
   safety.py          Secret redaction & dangerous-command blocklist
   db.py              SQLite WAL store (tasks, model_cooldowns, task_events, lessons_fts)
   worktree.py        Isolated mesh/<task_id> git worktrees, test gate, diff, merge/discard
-  workers.py         Pluggable WorkerAdapter ABC + OpenCodeAdapter
+  workers.py         Pluggable WorkerAdapter and CLI worker adapters
   scheduler.py       Quota-aware failover & WAITING_QUOTA auto-resume loop
   server.py          FastAPI REST + SSE server
   static/index.html  Single-file dark-mode dashboard (no npm build step)

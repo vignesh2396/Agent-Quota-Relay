@@ -20,6 +20,8 @@ from slim_mesh.safety import RotatingRedactedLogger
 from slim_mesh.usage import QuotaCache, probe_agy_usage, run_stop_hook
 from slim_mesh.workers import (
     AntigravityAdapter,
+    CodexAdapter,
+    GitHubCopilotAdapter,
     OpenCodeAdapter,
     WorkerAdapter,
     discover_antigravity_binary,
@@ -205,6 +207,28 @@ class MeshScheduler:
                         lambda exe=ag_exe: probe_agy_usage(exe, now=self._clock()),
                         ttl_seconds=float(config.antigravity.usage_poll_seconds),
                     )
+            if (
+                config.github_copilot.enabled
+                and GitHubCopilotAdapter(
+                    binary=config.github_copilot.binary
+                ).resolve_binary()
+            ):
+                default_adapters.append(
+                    GitHubCopilotAdapter(
+                        binary=config.github_copilot.binary,
+                        idle_timeout_seconds=config.scheduler.idle_timeout_seconds,
+                    )
+                )
+            if (
+                config.codex.enabled
+                and CodexAdapter(binary=config.codex.binary).resolve_binary()
+            ):
+                default_adapters.append(
+                    CodexAdapter(
+                        binary=config.codex.binary,
+                        idle_timeout_seconds=config.scheduler.idle_timeout_seconds,
+                    )
+                )
             if quota_cache is None:
                 if config.antigravity.stop_command and config.antigravity.enabled:
                     cmd = config.antigravity.stop_command
@@ -588,7 +612,7 @@ class MeshScheduler:
         if not ordered:
             msg = (
                 "allow_free_models=False but no paid models are configured "
-                "in slim_mesh.yaml (opencode.models / antigravity.models)."
+                "in slim_mesh.yaml (provider models lists)."
                 if not allow_free
                 else "No enabled models available (all models are disabled)."
             )

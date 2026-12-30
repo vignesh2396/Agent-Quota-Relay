@@ -583,6 +583,8 @@ def test_missing_prerequisites_warnings_in_doctor_and_startup(
     assert doc["git"]["ok"] is False
     assert doc["opencode"]["ok"] is False
     assert doc["antigravity"]["ok"] is False
+    assert doc["github_copilot"]["ok"] is False
+    assert doc["codex"]["ok"] is False
     assert len(doc["warnings"]) >= 2
     assert any("git" in w.lower() for w in doc["warnings"])
     assert any("worker" in w.lower() for w in doc["warnings"])

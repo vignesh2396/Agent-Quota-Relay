@@ -24,7 +24,12 @@ from slim_mesh.db import IdempotencyConflictError, MeshDB
 from slim_mesh.scheduler import MeshScheduler
 from slim_mesh.server import create_app
 from slim_mesh.usage import probe_agy_usage
-from slim_mesh.workers import AntigravityAdapter, OpenCodeAdapter
+from slim_mesh.workers import (
+    AntigravityAdapter,
+    CodexAdapter,
+    GitHubCopilotAdapter,
+    OpenCodeAdapter,
+)
 from slim_mesh.worktree import discard_task_worktree, get_task_diff, merge_task_branch
 
 
@@ -93,9 +98,19 @@ def _find_missing_prerequisites(config: MeshConfig) -> list[str]:
         if config.antigravity.enabled
         else None
     )
-    if not oc_exe and not ag_exe:
+    copilot_exe = (
+        GitHubCopilotAdapter(binary=config.github_copilot.binary).resolve_binary()
+        if config.github_copilot.enabled
+        else None
+    )
+    codex_exe = (
+        CodexAdapter(binary=config.codex.binary).resolve_binary()
+        if config.codex.enabled
+        else None
+    )
+    if not any((oc_exe, ag_exe, copilot_exe, codex_exe)):
         warnings.append(
-            "No coding worker CLI (opencode / agy) found on PATH; "
+            "No coding worker CLI (opencode / agy / copilot / codex) found on PATH; "
             "tasks will fail until a worker CLI is installed."
         )
     return warnings
@@ -136,7 +151,7 @@ def _check_db_readonly(db_path: Path) -> tuple[bool, bool, str]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="slim-mesh",
-        description="Quota-aware task queue & OpenCode auto-resume orchestrator.",
+        description="Quota-aware coding task queue and multi-worker orchestrator.",
     )
     parser.add_argument("--config", default=None, help="Path to slim_mesh.yaml")
     parser.add_argument(
@@ -305,6 +320,20 @@ def main(argv: list[str] | None = None) -> int:
             if exe:
                 ag_report["usage"] = probe_agy_usage(exe).to_dict()
         checks["antigravity"] = ag_report
+        copilot_ok, copilot_detail = GitHubCopilotAdapter(
+            binary=config.github_copilot.binary
+        ).is_available()
+        checks["github_copilot"] = {
+            "ok": copilot_ok,
+            "enabled": config.github_copilot.enabled,
+            "detail": copilot_detail,
+        }
+        codex_ok, codex_detail = CodexAdapter(binary=config.codex.binary).is_available()
+        checks["codex"] = {
+            "ok": codex_ok,
+            "enabled": config.codex.enabled,
+            "detail": codex_detail,
+        }
         checks["config"] = str(config.source_path or "built-in defaults")
         db_exists, db_ok, db_detail = _check_db_readonly(config.db_path)
         checks["db_ok"] = db_ok

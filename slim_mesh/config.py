@@ -20,7 +20,6 @@ DEFAULT_MODELS: tuple[dict[str, Any], ...] = (
     {"id": "opencode/hy4-flash-free", "free": True},
     {"id": "opencode/iceman-free", "free": True},
     {"id": "opencode/muse-ember-1.1-free", "free": True},
-    {"id": "opencode/subq-savant-1.4-free", "free": True},
 )
 
 
@@ -29,6 +28,14 @@ DEFAULT_ANTIGRAVITY_MODELS: tuple[dict[str, Any], ...] = (
     {"id": "gemini-4-hydrogen-high", "free": True},
     {"id": "gemini-helium-medium", "free": True},
     {"id": "gemini-4-hydrogen-medium", "free": True},
+)
+
+DEFAULT_GITHUB_COPILOT_MODELS: tuple[dict[str, Any], ...] = (
+    {"id": "fusion", "free": False},
+)
+
+DEFAULT_CODEX_MODELS: tuple[dict[str, Any], ...] = (
+    {"id": "gpt-6.2-sol", "free": False},
 )
 
 
@@ -89,12 +96,37 @@ class AntigravityConfig:
 
 
 @dataclass(frozen=True)
+class GitHubCopilotConfig:
+    enabled: bool = True
+    binary: str = "copilot"
+    models: tuple[ModelSpec, ...] = field(
+        default_factory=lambda: tuple(
+            ModelSpec(id=m["id"], free=bool(m["free"]))
+            for m in DEFAULT_GITHUB_COPILOT_MODELS
+        )
+    )
+
+
+@dataclass(frozen=True)
+class CodexConfig:
+    enabled: bool = True
+    binary: str = "codex"
+    models: tuple[ModelSpec, ...] = field(
+        default_factory=lambda: tuple(
+            ModelSpec(id=m["id"], free=bool(m["free"])) for m in DEFAULT_CODEX_MODELS
+        )
+    )
+
+
+@dataclass(frozen=True)
 class MeshConfig:
     db_path: Path = Path("slim_mesh.db")
     server: ServerConfig = field(default_factory=ServerConfig)
     scheduler: SchedulerConfig = field(default_factory=SchedulerConfig)
     opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
     antigravity: AntigravityConfig = field(default_factory=AntigravityConfig)
+    github_copilot: GitHubCopilotConfig = field(default_factory=GitHubCopilotConfig)
+    codex: CodexConfig = field(default_factory=CodexConfig)
     rotation: tuple[str, ...] = ()
     source_path: Path | None = None
 
@@ -231,14 +263,22 @@ def worker_model_specs(
         by_worker["opencode"] = config.opencode.models
         if config.antigravity.enabled:
             by_worker["antigravity"] = config.antigravity.models
+        if config.github_copilot.enabled:
+            by_worker["github_copilot"] = config.github_copilot.models
+        if config.codex.enabled:
+            by_worker["codex"] = config.codex.models
     else:
         for name in worker_names:
-            if name == "antigravity":
-                if config.antigravity.enabled:
-                    by_worker["antigravity"] = config.antigravity.models
-            else:
-                # Custom/test adapters (e.g. FakeWorkerAdapter named "opencode")
-                # continue to inherit opencode.models.
+            if name == "opencode":
+                by_worker[name] = config.opencode.models
+            elif name == "antigravity" and config.antigravity.enabled:
+                by_worker[name] = config.antigravity.models
+            elif name == "github_copilot" and config.github_copilot.enabled:
+                by_worker[name] = config.github_copilot.models
+            elif name == "codex" and config.codex.enabled:
+                by_worker[name] = config.codex.models
+            elif name not in ("antigravity", "github_copilot", "codex"):
+                # Custom/test adapters continue to inherit opencode.models.
                 by_worker[name] = config.opencode.models
 
     default_order = _interleave_models(by_worker)
@@ -466,6 +506,31 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
             field_name="antigravity.models",
         ),
     )
+    copilot_raw = raw.get("github_copilot") or {}
+    if not isinstance(copilot_raw, dict):
+        raise TypeError("github_copilot must be a YAML mapping")
+    github_copilot = GitHubCopilotConfig(
+        enabled=bool(copilot_raw.get("enabled", True)),
+        binary=str(copilot_raw.get("binary", "copilot")).strip() or "copilot",
+        models=_parse_models(
+            copilot_raw.get("models"),
+            default_models=GitHubCopilotConfig().models,
+            field_name="github_copilot.models",
+        ),
+    )
+
+    codex_raw = raw.get("codex") or {}
+    if not isinstance(codex_raw, dict):
+        raise TypeError("codex must be a YAML mapping")
+    codex = CodexConfig(
+        enabled=bool(codex_raw.get("enabled", True)),
+        binary=str(codex_raw.get("binary", "codex")).strip() or "codex",
+        models=_parse_models(
+            codex_raw.get("models"),
+            default_models=CodexConfig().models,
+            field_name="codex.models",
+        ),
+    )
     rotation = _parse_rotation(raw.get("rotation"))
 
     return MeshConfig(
@@ -474,6 +539,8 @@ def load_config(config_path: Path | str | None = None) -> MeshConfig:
         scheduler=scheduler,
         opencode=opencode,
         antigravity=antigravity,
+        github_copilot=github_copilot,
+        codex=codex,
         rotation=rotation,
         source_path=resolved_file,
     )

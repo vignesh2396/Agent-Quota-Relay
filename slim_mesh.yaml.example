@@ -41,8 +41,6 @@ opencode:
       free: true
     - id: "opencode/muse-ember-1.1-free"
       free: true
-    - id: "opencode/subq-savant-1.4-free"
-      free: true
 
 antigravity:
   enabled: true
@@ -63,3 +61,17 @@ antigravity:
       free: true
     - id: "gemini-4-hydrogen-medium"
       free: true
+
+github_copilot:
+  enabled: true
+  binary: copilot
+  models:
+    - id: fusion
+      free: false
+
+codex:
+  enabled: true
+  binary: codex
+  models:
+    - id: gpt-6.2-sol
+      free: false
