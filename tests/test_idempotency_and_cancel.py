@@ -186,6 +186,36 @@ def test_db_request_cancel_outcomes_and_fence_preservation(mesh_db: MeshDB) -> N
     assert resolved is not None and resolved["cancel_fence_state"] == "confirmed"
 
 
+def test_recover_orphaned_running_tasks_finalizes_fenced_cancel(
+    mesh_db: MeshDB,
+) -> None:
+    fenced_task = mesh_db.add_task(title="Fenced", prompt="p", repo_path="r")
+    unfenced_task = mesh_db.add_task(title="Unfenced", prompt="p", repo_path="r")
+    mesh_db.update_task(fenced_task["task_id"], status="RUNNING")
+    mesh_db.update_task(unfenced_task["task_id"], status="RUNNING")
+    fenced = mesh_db.request_cancel(fenced_task["task_id"])
+    assert fenced["outcome"] == "fenced"
+
+    recovered = mesh_db.recover_orphaned_running_tasks()
+    assert fenced_task["task_id"] in recovered
+    assert unfenced_task["task_id"] in recovered
+
+    fenced_after = mesh_db.get_task(fenced_task["task_id"])
+    assert fenced_after is not None
+    assert fenced_after["status"] == "CANCELLED"
+    assert fenced_after["cancel_fence_state"] == "confirmed"
+    assert fenced_after["next_retry_at"] is None
+    assert fenced_after["finished_at"] is not None
+    assert any(
+        ev["stage"] == "CANCELLED" for ev in mesh_db.list_events(fenced_task["task_id"])
+    )
+
+    unfenced_after = mesh_db.get_task(unfenced_task["task_id"])
+    assert unfenced_after is not None
+    assert unfenced_after["status"] == "QUEUED"
+    assert unfenced_after["cancel_fence_state"] == ""
+
+
 def test_api_idempotency_and_cancel_contract(
     mesh_config: MeshConfig,
     mesh_db: MeshDB,

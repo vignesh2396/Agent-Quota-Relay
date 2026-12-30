@@ -968,29 +968,52 @@ class MeshDB:
         return self._row_to_task(updated)
 
     def recover_orphaned_running_tasks(self) -> list[str]:
-        """Reset any tasks left in RUNNING after a crash back to QUEUED."""
+        """Reset unfenced RUNNING tasks to QUEUED and finalize fenced cancellations."""
         now = self._clock()
         recovered: list[str] = []
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT task_id FROM tasks WHERE status = 'RUNNING'"
+                "SELECT task_id, cancel_fence_state FROM tasks WHERE status = 'RUNNING'"
             ).fetchall()
             for row in rows:
                 tid = str(row["task_id"])
                 recovered.append(tid)
-                conn.execute(
-                    "UPDATE tasks SET status = 'QUEUED', updated_at = ? "
-                    "WHERE task_id = ?",
-                    (now, tid),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO task_events (task_id, stage, level, message, created_at)
-                    VALUES (?, 'RECOVERY', 'warn',
-                            'Recovered orphaned RUNNING task back to QUEUED after restart', ?)
-                    """,
-                    (tid, now),
-                )
+                if str(row["cancel_fence_state"] or "") == "fenced":
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'CANCELLED',
+                            cancel_fence_state = 'confirmed',
+                            next_retry_at = NULL,
+                            finished_at = ?,
+                            updated_at = ?
+                        WHERE task_id = ?
+                        """,
+                        (now, now, tid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO task_events (task_id, stage, level, message, created_at)
+                        VALUES (?, 'CANCELLED', 'warn',
+                                'Finalized fenced cancellation during crash recovery', ?)
+                        """,
+                        (tid, now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'QUEUED', updated_at = ? "
+                        "WHERE task_id = ?",
+                        (now, tid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO task_events (task_id, stage, level, message, created_at)
+                        VALUES (?, 'RECOVERY', 'warn',
+                                'Recovered orphaned RUNNING task back to QUEUED after restart', ?)
+                        """,
+                        (tid, now),
+                    )
             if recovered:
                 self._bump_version(conn)
         return recovered
